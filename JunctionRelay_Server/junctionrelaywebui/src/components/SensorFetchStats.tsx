@@ -151,7 +151,7 @@ const SensorFetchStats: React.FC<SensorFetchStatsProps> = ({
                 <Box sx={{ mt: 1, display: 'flex', alignItems: 'center' }}>
                     <InfoIcon sx={{ mr: 1, color: 'info.main', fontSize: 16 }} />
                     <Typography variant="caption" color="info.main">
-                        Last tested: {new Date(collector.lastTested + 'Z').toLocaleString()}
+                        Last tested: {new Date(/Z$|[+-]\d\d:\d\d$/.test(collector.lastTested) ? collector.lastTested : collector.lastTested + 'Z').toLocaleString()}
                     </Typography>
                 </Box>
             )}

@@ -25,9 +25,11 @@ namespace JunctionRelayServer.Services
     {
         private readonly IService_Auth _authService;
         private readonly IConfiguration _configuration;
+        private readonly Service_CloudOwnerStore? _cloudOwnerStore;
 
-        public Service_AuthMode(IService_Auth authService, IConfiguration configuration)
+        public Service_AuthMode(IService_Auth authService, IConfiguration configuration, Service_CloudOwnerStore? cloudOwnerStore = null)
         {
+            _cloudOwnerStore = cloudOwnerStore;
             _authService = authService ?? throw new ArgumentNullException(nameof(authService));
             _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         }
@@ -40,6 +42,11 @@ namespace JunctionRelayServer.Services
         public async Task SetAuthModeAsync(string mode)
         {
             await _authService.SetAuthModeAsync(mode);
+
+            // Leaving cloud mode (an authorized action) releases the cloud owner binding, so the
+            // next cloud setup can bind a new owner. Logins and logouts never change it.
+            if (!string.Equals(mode, "cloud", StringComparison.OrdinalIgnoreCase))
+                _cloudOwnerStore?.Clear();
         }
 
         public async Task<bool> IsAuthConfiguredAsync()

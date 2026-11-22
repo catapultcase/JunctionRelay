@@ -159,7 +159,7 @@ namespace JunctionRelayServer.Services
             _logger.LogInformation("[AUTH] User logged out: {UserId}", userId);
         }
 
-        public void LogOAuthFlow(string flowStep, string? state = null, string? code = null, bool success = true, string? errorMessage = null)
+        public void LogOAuthFlow(string flowStep, bool success = true, string? errorMessage = null)
         {
             if (!_isEnabled) return;
 
@@ -170,8 +170,6 @@ namespace JunctionRelayServer.Services
                 backendId = _backendIdentity.GetBackendId(),
                 backendName = _backendIdentity.GetFriendlyName(),
                 flowStep = flowStep,
-                state = state,
-                codePreview = code?.Length > 10 ? code.Substring(0, 10) + "..." : code,
                 success = success,
                 errorMessage = errorMessage
             };

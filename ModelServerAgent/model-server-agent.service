@@ -1,0 +1,21 @@
+# JunctionRelay model server agent (ModelServerAgent/README.md). Install as
+# /etc/systemd/system/model-server-agent.service; set User= to the control script's user.
+[Unit]
+Description=JunctionRelay model server agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The user the control script runs as (it needs that user's docker group, ssh keys and $HOME).
+User=serving
+ExecStart=/usr/bin/python3 /opt/model-server-agent/model_server_agent.py --config /etc/model-server-agent/agent.json
+# The key stays root-only on disk; systemd hands this service a private copy.
+LoadCredential=model-server-key:/etc/model-server-agent/key
+# ⛔ process, not control-group: a load the control script detached (setsid, tmux) must survive
+# an agent restart. No PrivateTmp either: the script's tmux socket lives in /tmp.
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -21,6 +21,7 @@ using System.Data;
 using Microsoft.Data.Sqlite;
 using System.Runtime.InteropServices;
 using JunctionRelayServer.Services;
+using JunctionRelayServer.Extensions;
 using JunctionRelayServer.Collectors;
 using JunctionRelayServer.Interfaces;
 using JunctionRelayServer.Models;
@@ -194,25 +195,16 @@ if (tempDataDeletionService.HasDeletionMarker())
 
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowFrontend", policy =>
-    {
-        // The SPA is served from the same origin (port 7180), so most requests
-        // are same-origin and bypass CORS entirely. This policy covers:
-        //   - localhost:3000  (React dev server during development)
-        //   - port 7180       (LAN clients hitting the embedded SPA)
-        policy.SetIsOriginAllowed(origin =>
-              {
-                  if (Uri.TryCreate(origin, UriKind.Absolute, out var uri))
-                  {
-                      if (uri.Host == "localhost" && uri.Port == 3000) return true;
-                      if (uri.Port == 7180) return true;
-                  }
-                  return false;
-              })
-              .WithHeaders("Content-Type", "Authorization", "X-Requested-With")
-              .AllowAnyMethod()
-              .AllowCredentials();
-    });
+    // Audit finding M3: this policy grants credentialed cross-origin access, so it can only
+    // trust an explicit allow-list. CorsOriginAllowList builds it from configuration on top
+    // of the server's own loopback origins and the documented localhost dev origins
+    // (http://localhost:3000), and matches scheme + host + port exactly - no port-only,
+    // substring or wildcard match. Anything unlisted gets no CORS response headers at all.
+    //
+    // The SPA is served from this same port, so normal UI traffic is same-origin and never
+    // consults this policy; LAN clients only need their host listed when they run a second
+    // origin (separate SPA host, reverse-proxy name, TLS front end) under Cors:AllowedOrigins.
+    options.AddAllowFrontendPolicy(builder.Configuration);
 });
 
 // Security: per-IP rate limit on the login endpoint (brute-force).
@@ -276,9 +268,12 @@ builder.Services.AddDataProtection()
 // Register the secrets service
 builder.Services.AddSingleton<ISecretsService, Service_Secrets>();
 builder.Services.AddSingleton<Service_CloudSessionStore>();
+builder.Services.AddSingleton<Service_CloudLoginStateStore>();
+builder.Services.AddSingleton<Service_CloudOwnerStore>();
 builder.Services.AddSingleton<Service_AuthCookieManager>();
 
-// DUAL AUTHENTICATION: Support BOTH Local JWT and Clerk tokens
+// LOCAL JWT AUTHENTICATION: The "Local" scheme validates on-device tokens. Cloud mode is not a
+// bearer scheme - cloud tokens are validated by AuthModeAuthorizationHandler via the Cloud API.
 // Get JWT secret and backend ID from services
 var backendIdentityService = new Service_BackendIdentity(builder.Environment);
 var jwtSecretKey = builder.Configuration["Jwt:SecretKey"] ?? backendIdentityService.GetJwtSecret();
@@ -289,83 +284,13 @@ builder.Configuration["Jwt:SecretKey"] = jwtSecretKey;
 
 var jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? "JunctionRelay";
 
-builder.Services.AddAuthentication(options =>
-{
-    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
-    options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
-})
+// Authentication schemes and authorization policies live in AuthRegistration so they can be
+// built and asserted in tests/JwtSchemeRegression. The dormant "Clerk" bearer scheme that used
+// to sit in the default policy was removed (audit L2); cloud mode never used it.
+var authBuilder = builder.Services.AddAuthentication(AuthRegistration.ConfigureAuthenticationSchemes);
+AuthRegistration.AddBearerSchemes(authBuilder, jwtSecretKey, jwtIssuer);
 
-.AddJwtBearer("Local", options =>
-{
-    options.TokenValidationParameters = new TokenValidationParameters
-    {
-        ValidateIssuerSigningKey = true,
-        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecretKey)),
-        ValidateIssuer = true,
-        ValidIssuer = jwtIssuer,
-        ValidateAudience = true,
-        ValidAudience = jwtIssuer, // Your JWT service uses issuer as audience
-        ValidateLifetime = true,
-        ClockSkew = TimeSpan.Zero,
-        NameClaimType = System.Security.Claims.ClaimTypes.Name
-    };
-
-    options.Events = new JwtBearerEvents
-    {
-        OnAuthenticationFailed = context =>
-        {
-            // Console.WriteLine($"Local JWT Authentication failed: {context.Exception.Message}");
-            return Task.CompletedTask;
-        },
-        OnTokenValidated = context =>
-        {
-            // Console.WriteLine($"Local JWT token validated successfully for: {context.Principal?.Identity?.Name}");
-            return Task.CompletedTask;
-        }
-    };
-})
-.AddJwtBearer("Clerk", options =>
-{
-    // JunctionRelay Cloud authentication - public Clerk instance for cloud features
-    options.Authority = "https://accounts.junctionrelay.com";
-    options.TokenValidationParameters = new TokenValidationParameters
-    {
-        ValidateIssuer = true,
-        ValidateAudience = false, // FIXED: Clerk tokens don't have audience - DISABLE validation
-        ValidateLifetime = true,
-        ClockSkew = TimeSpan.FromMinutes(5),
-        NameClaimType = "email" // Clerk uses email claim
-    };
-
-    options.Events = new JwtBearerEvents
-    {
-        OnAuthenticationFailed = context =>
-        {
-            // Console.WriteLine($"Clerk JWT Authentication failed: {context.Exception.Message}");
-            return Task.CompletedTask;
-        },
-        OnTokenValidated = context =>
-        {
-            // Console.WriteLine($"Clerk JWT token validated successfully for: {context.Principal?.Identity?.Name}");
-            return Task.CompletedTask;
-        }
-    };
-});
-
-// Authorization policy that accepts BOTH authentication schemes
-builder.Services.AddAuthorization(options =>
-{
-    options.AddPolicy("RequireAuth", policy =>
-    {
-        policy.AddAuthenticationSchemes("Local", "Clerk")
-              .RequireAuthenticatedUser();
-    });
-
-    // Default policy accepts both
-    options.DefaultPolicy = new AuthorizationPolicyBuilder("Local", "Clerk")
-        .RequireAuthenticatedUser()
-        .Build();
-});
+builder.Services.AddAuthorization(AuthRegistration.ConfigureAuthorization);
 
 // Register authentication services
 builder.Services.AddSingleton<IService_Auth, Service_Auth>();
@@ -458,14 +383,31 @@ builder.Services.AddScoped<Service_Lab_Query>();
 // The backups page as data: locations, the jobs between them, rules.
 builder.Services.AddScoped<Service_Database_Manager_Lab_BackupDesign>();
 builder.Services.AddScoped<Service_Database_Manager_Lab_Network>();
+builder.Services.AddSingleton<Service_Lab_Network_Engine>();
 
 // Models module (MODELS) — the weights catalog, serving map and measurement ledger.
 builder.Services.AddScoped<Service_Database_Manager_Models_Catalog>();
 builder.Services.AddScoped<Service_Database_Manager_Models_Serving>();
-builder.Services.AddScoped<Service_Database_Manager_Models_ServingDesign>();
+builder.Services.AddScoped<Service_Database_Manager_Models_ServingTargets>();
+builder.Services.AddScoped<Service_Database_Manager_Models_ServingJobs>();
+builder.Services.AddScoped<Service_Database_Manager_Models_ServingIntegrations>();
+builder.Services.AddScoped<Service_Database_Manager_Models_ServingProfiles>();
+builder.Services.AddScoped<Service_Models_Serving_Profiles>();
+builder.Services.AddSingleton<Service_Models_Serving_Runner>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<Service_Models_Serving_Runner>());
+builder.Services.AddScoped<Service_Models_Serving_Catalog>();
+builder.Services.AddScoped<Service_Models_Serving_Contract>();
+builder.Services.AddSingleton<Service_Models_Serving_Poke>();
+builder.Services.AddSingleton<Service_Models_Serving_Activator>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<Service_Models_Serving_Activator>());
+
 builder.Services.AddScoped<Service_Database_Manager_Models_Benchmarks>();
 builder.Services.AddScoped<Service_Database_Manager_Models_ReferenceScores>();
 builder.Services.AddScoped<Service_Database_Manager_Models_FitVerdicts>();
+builder.Services.AddScoped<Service_Database_Manager_Models_Storage>();
+builder.Services.AddScoped<Service_Models_StorageScan>();
+builder.Services.AddSingleton<Service_Models_HfResolver>();
+builder.Services.AddScoped<Service_Database_Manager_Models_Summary>();
 
 // Lab/Models cloud sync push — opt-in, allowlist-projected (Model_Lab_SyncContract).
 // Singleton: Service_CloudSync's loop and the controller share its status.
@@ -478,10 +420,19 @@ builder.Services.AddSingleton<Service_Lab_CloudSyncPush>();
 // environment override, so a container deploy sets the key through the UI like any
 // other install.
 builder.Services.AddSingleton<Service_Lab_McpKey>();
+builder.Services.AddSingleton<Service_Lab_IntegrationKey>();
+builder.Services.AddSingleton<Service_Models_ServerKeys>();
 builder.Services.AddSingleton<Service_Lab_MCP_Tools>();
 builder.Services.AddSingleton<Service_Models_MCP_Tools>();
 builder.Services
-    .AddMcpServer()
+    .AddMcpServer(o =>
+    {
+        o.ServerInstructions = Service_Lab_MCP_Guide.Text;
+        // ONE place where a tools/call with the wrong arguments is answered: the tool's real
+        // parameter names, not the framework's "An error occurred invoking '<tool>'." See
+        // Service_MCP_Argument_Help.
+        o.Filters.Request.CallToolFilters.Add(Service_MCP_Argument_Help.Filter);
+    })
     .WithHttpTransport()
     .WithTools<Service_Lab_MCP_Tools>()
     .WithTools<Service_Models_MCP_Tools>();   // same /mcp, same key — same box, same trust boundary
@@ -696,6 +647,10 @@ builder.Services.AddControllersWithViews(options =>
     {
         // Use camelCase for JSON property names to match frontend TypeScript conventions
         options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
+        // Every stored timestamp is UTC; SQLite returns it as Unspecified, which System.Text.Json
+        // writes without the Z - the browser then reads it as local and every time is off by the
+        // viewer's offset. One converter fixes every endpoint. See Service_Json_UtcDateTimeConverter.
+        options.JsonSerializerOptions.Converters.Add(new Service_Json_UtcDateTimeConverter());
     });
 
 // Configure request size limits for large file uploads (database backups)
@@ -928,7 +883,7 @@ app.Use(async (context, next) =>
     await next();
 });
 
-app.UseCors("AllowFrontend");
+app.UseCors(CorsOriginAllowList.PolicyName);
 
 // Add WebSocket middleware BEFORE static files
 app.UseWebSockets();
@@ -1047,52 +1002,17 @@ app.UseAuthorization();
 
 app.MapControllers();
 
-// Lab MCP endpoint (HOMELAB). The global AuthorizeFilter covers MVC controllers only, so
-// this endpoint carries its own key check: a machine-to-machine client cannot refresh an
-// 8-hour user JWT, and the key must hold even when the server's auth mode is `none`.
-//
-// The key is resolved per request from Service_Lab_McpKey, so it can be set, unlocked or
-// cleared while the server runs.
-app.UseWhen(
-    context => context.Request.Path.StartsWithSegments("/mcp"),
-    branch => branch.Use(async (context, next) =>
-    {
-        var keyService = context.RequestServices.GetRequiredService<Service_Lab_McpKey>();
-        var expected = await keyService.ResolveKeyAsync();
-
-        // No key configured, or password-protected and still locked. Answer 404 rather
-        // than 401 so the endpoint is indistinguishable from a route that does not exist —
-        // an unauthenticated probe learns nothing about whether MCP is available here.
-        if (string.IsNullOrEmpty(expected))
-        {
-            context.Response.StatusCode = StatusCodes.Status404NotFound;
-            return;
-        }
-
-        var header = context.Request.Headers.Authorization.ToString();
-        const string scheme = "Bearer ";
-
-        var presented = header.StartsWith(scheme, StringComparison.OrdinalIgnoreCase)
-            ? System.Text.Encoding.UTF8.GetBytes(header[scheme.Length..].Trim())
-            : Array.Empty<byte>();
-
-        var expectedBytes = System.Text.Encoding.UTF8.GetBytes(expected);
-
-        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(presented, expectedBytes))
-        {
-            // 404, matching the no-key case (and the cloud head): a wrong key must be
-            // indistinguishable from the endpoint not existing, or probing with garbage
-            // keys confirms that MCP is here at all.
-            context.Response.StatusCode = StatusCodes.Status404NotFound;
-            return;
-        }
-
-        await next();
-    }));
+// The key check in front of /mcp and /api/serving: the local key opens both, the integration key
+// opens /api/serving only. See LabKeyGateExtensions.
+app.UseLabKeyGate();
 
 // Rate-limited (audit L2). Every request costs a settings read and a decrypt before
 // the key is even compared, and this endpoint is frequently internet-facing.
 app.MapMcp("/mcp").RequireRateLimiting("mcp-local");
+
+// The serving contract and the applied report (GET /api/serving/<alias>, POST .../applied): the
+// integration key, or the same key as /mcp. See ServingContractEndpoints.
+app.MapServingContract().RequireRateLimiting("mcp-local");
 
 app.MapFallbackToFile("index.html", webUiFiles);
 

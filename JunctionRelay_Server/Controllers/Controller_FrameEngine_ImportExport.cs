@@ -20,6 +20,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using JunctionRelayServer.Services;
+using JunctionRelayServer.Services.CollectorPlugins;
 using JunctionRelayServer.Utils;
 using JunctionRelayServer.Models;
 
@@ -37,6 +38,8 @@ namespace JunctionRelayServer.Controllers
         private readonly IWebHostEnvironment _webHostEnvironment;
         private readonly DatabasePathProvider _dbPathProvider;
         private readonly Service_Database_Manager_Subscriptions _subscriptionService;
+
+        private static readonly string[] ZipExtensions = { ".zip" };
 
         public Controller_FrameEngine_ImportExport(
             Service_Database_Manager_FrameEngine frameLayoutService,
@@ -273,14 +276,11 @@ namespace JunctionRelayServer.Controllers
                 if (string.IsNullOrWhiteSpace(request.ZipPath))
                     return BadRequest(new { success = false, error = "zipPath is required" });
 
-                // Resolve path — allow both absolute and relative to downloads dir
-                var zipPath = request.ZipPath;
-                if (!Path.IsPathRooted(zipPath))
-                {
-                    zipPath = Path.Combine(GetDownloadsPath(), zipPath);
-                }
+                // Resolve path — a file name in the downloads dir, or a full path directly inside it
+                if (!Service_PluginUploadGuard.TryResolveStoredFilePath(GetDownloadsPath(), request.ZipPath, ZipExtensions,
+                        out var resolvedPath, out var pathError))
+                    return BadRequest(new { success = false, error = pathError });
 
-                var resolvedPath = Path.GetFullPath(zipPath);
                 if (!System.IO.File.Exists(resolvedPath))
                     return NotFound(new { success = false, error = "ZIP file not found" });
 

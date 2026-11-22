@@ -31,10 +31,12 @@ namespace JunctionRelayServer.Services
     /// <summary>
     /// Custom authorization handler that respects the server's auth mode setting.
     /// When auth mode is "none", all requests are allowed through.
+    /// When the auth mode cannot be read, every request is refused (fail closed).
     /// When auth mode is "local", normal JWT validation applies (ASP.NET "Local" scheme).
     /// When auth mode is "cloud", validates the Bearer token against the Cloud API,
     /// because cloud tokens are issued by api.junctionrelay.com (HS256), not by Clerk's
-    /// JWKS (RS256), so the ASP.NET "Clerk" JWT scheme cannot validate them.
+    /// JWKS (RS256), so the ASP.NET "Clerk" JWT scheme cannot validate them. The token is
+    /// accepted only when the validated user id equals the server's stored owner id.
     /// After successful cloud validation, sets HttpContext.User with token claims
     /// so controllers can use User.Identity consistently across all auth modes.
     /// </summary>
@@ -53,7 +55,26 @@ namespace JunctionRelayServer.Services
         {
             using var scope = _serviceProvider.CreateScope();
             var authModeService = scope.ServiceProvider.GetRequiredService<IAuthModeService>();
-            var mode = await authModeService.GetCurrentAuthModeAsync();
+            string mode;
+            try
+            {
+                mode = await authModeService.GetCurrentAuthModeAsync();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AuthModeHandler] Could not read authentication mode: {ex.GetType().Name}. Refusing request.");
+                context.Fail();
+                return;
+            }
+
+            // Fail closed: if the mode could not be read, refuse the request outright, even
+            // if another handler (e.g. a valid local JWT) would otherwise succeed. The read
+            // failure has already been logged by the auth service.
+            if (mode == Service_Auth.AuthModeUnavailable)
+            {
+                context.Fail();
+                return;
+            }
 
             if (mode == "none")
             {
@@ -80,8 +101,10 @@ namespace JunctionRelayServer.Services
                         try
                         {
                             var cloudAuthService = scope.ServiceProvider.GetRequiredService<ICloudAuthService>();
-                            var result = await cloudAuthService.ValidateTokenAsync(authHeader);
-                            if (result is OkObjectResult)
+                            // Accept only the server's stored owner: any other JunctionRelay Cloud
+                            // account, a missing id, no stored owner or a validation error is refused.
+                            var ownerId = await cloudAuthService.ValidateOwnerTokenAsync(authHeader);
+                            if (!string.IsNullOrEmpty(ownerId))
                             {
                                 // Token is valid — set ClaimsPrincipal so controllers can use
                                 // HttpContext.User.Identity.Name, User.Claims, etc.

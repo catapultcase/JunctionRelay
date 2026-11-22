@@ -29,8 +29,11 @@ using System.Text.Json;
 namespace JunctionRelayServer.Controllers
 {
     [Route("api/websocket")]
+    // No [AllowAnonymous]: the global AuthorizeFilter (AuthModeAuthorizationHandler) runs
+    // before the upgrade, so local/cloud mode refuse an unauthenticated upgrade with 401.
+    // The web UI authenticates via the jr_session cookie, which the browser sends on the
+    // same-origin upgrade request and the cookie-to-header middleware turns into a Bearer token.
     [ApiController]
-    [AllowAnonymous]
     public class Controller_WebSocket : ControllerBase
     {
         private readonly Service_Manager_WebSocket_Client _webSocketService;

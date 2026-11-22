@@ -190,22 +190,88 @@ namespace JunctionRelayServer.Services
 
         private static string Gb(double? g) => g is null ? "?" : g >= 1 ? $"{g:0.##}G" : $"{g * 1000:0}M";
 
+        // The plan= every network tool takes: the manager reads and creates on that version of the page.
+        private static async Task<string?> UsePlanAsync(Service_Database_Manager_Lab_Network db, string? plan)
+        {
+            var (id, error) = await db.FindPlanAsync(plan);
+            if (id is int p) db.Plan = p;
+            return error;
+        }
+
+        [McpServerTool(Name = "lab_network_plans")]
+        [Description("Plans: other versions of the network page, edited apart from the Deployed one (the page's tabs). " +
+                     "action list (default): every plan, draft or archived. create: a new draft plan named name, a copy of " +
+                     "from (a plan's name or id; default Deployed). rename: plan to name. delete: a plan and everything on it. " +
+                     "deploy: the plan becomes the Deployed page and the old Deployed page is kept as an archived, read-only " +
+                     "plan (deploying that one is the undo) - only when the physical work is done; ask the owner first. Every other " +
+                     "lab_network* tool takes plan= to work on a plan instead of Deployed.")]
+        public async Task<string> LabNetworkPlansAsync(
+            [Description("list, create, rename, delete or deploy.")] string? action = "list",
+            [Description("The plan to rename, delete or deploy: name or id.")] string? plan = null,
+            [Description("create/rename: the plan's name, e.g. 'Rack move'.")] string? name = null,
+            [Description("create: the version to copy - a plan's name or id; omit for Deployed.")] string? from = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            switch ((action ?? "list").Trim().ToLowerInvariant())
+            {
+                case "list":
+                {
+                    var plans = await db.GetPlansAsync();
+                    if (plans.Count == 0) return "No plans: only Deployed. lab_network_plans action=create name=... makes one.";
+                    return "Deployed (plan 0)\n" + string.Join("\n", plans.Select(p => $"#{p.Id} {p.Name} | {p.Status}{(p.ArchivedAt.HasValue ? $", replaced {p.ArchivedAt:yyyy-MM-dd}" : "")}"));
+                }
+                case "create":
+                {
+                    if (string.IsNullOrWhiteSpace(name)) return "create needs name.";
+                    var (src, err) = await db.FindPlanAsync(from);
+                    if (err != null) return err;
+                    var id = await db.CreatePlanAsync(name, src!.Value);
+                    return $"Created plan #{id} {name.Trim()}, a copy of {(src == 0 ? "Deployed" : $"plan #{src}")}. Work on it with plan={id}.";
+                }
+                default:
+                {
+                    var (id, err) = await db.FindPlanAsync(plan);
+                    if (err != null) return err;
+                    if (id == 0) return "That is Deployed - name a plan.";
+                    switch (action!.Trim().ToLowerInvariant())
+                    {
+                        case "rename":
+                            if (string.IsNullOrWhiteSpace(name)) return "rename needs name.";
+                            await db.RenamePlanAsync(id!.Value, name);
+                            return $"Plan #{id} is now {name.Trim()}.";
+                        case "delete":
+                            return await db.DeletePlanAsync(id!.Value) ? $"Deleted plan #{id} and everything on it." : $"No plan #{id}.";
+                        case "deploy":
+                            var archive = await db.DeployPlanAsync(id!.Value);
+                            return $"Plan #{id} is now Deployed; the page it replaced is archived as plan #{archive} (read-only; deploy it to undo).";
+                        default:
+                            return "action must be list, create, rename, delete or deploy.";
+                    }
+                }
+            }
+        }
+
         [McpServerTool(Name = "lab_network")]
         [Description("Read the Homelab network page: every device (a Lab machine, a Lab component such as a switch, or a " +
                      "placeholder for something not bought yet) grouped by its Lab Space, each port (media, speed, card " +
                      "edge, fitted module) with what it links to, the zones (dmz or untrusted, drawn as a red hatched outline " +
-                     "around their devices), and the checks (speed mismatches, planned links, devices with no ports). Every " +
-                     "node, port, link and zone id here is what the other lab_*network tools take.")]
-        public async Task<string> LabNetworkAsync()
+                     "around their devices), the VLANs (tag, name, colour, subnet, gateway) with each port's membership (untagged = " +
+                     "access, tagged = trunk), and the checks (speed mismatches, planned links, devices with no ports, VLAN gaps). Every " +
+                     "node, port, link and zone id here is what the other lab_*network tools take. lab_vlans traces one VLAN's path.")]
+        public async Task<string> LabNetworkAsync([Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
-            var g = await scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>().GetGraphAsync();
+            var netDb = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(netDb, plan) is string planError) return planError;
+            var g = await netDb.GetGraphAsync();
             if (g.Nodes.Count == 0) return "The network page is empty. Add devices with lab_set_network_node (machine=, component= or a placeholder label=).";
             var ports = g.Ports.ToDictionary(p => p.Id);
             var nodes = g.Nodes.ToDictionary(n => n.Id);
             var linkOf = new Dictionary<int, Model_Lab_NetworkLink>();
             foreach (var l in g.Links) { linkOf[l.PortAId] = l; linkOf[l.PortBId] = l; }
             var zoneOf = g.Zones.SelectMany(z => z.NodeIds.Select(id => (id, z))).ToDictionary(x => x.id, x => x.z);
+            var vlanTag = g.Vlans.ToDictionary(v => v.Id, v => v.Tag);
             var sb = new StringBuilder();
             foreach (var grp in g.Nodes.GroupBy(n => n.FrameSpaceName == null ? "(not in a Space)"
                          : n.SubSpaceName != null ? $"{n.FrameSpaceName} > {n.SubSpaceName}" : n.FrameSpaceName)
@@ -228,11 +294,13 @@ namespace JunctionRelayServer.Services
                         var line = $"    port #{p.Id} {p.Name} {p.Media} {Gb(p.SpeedGb)} ({p.Side} {p.Position})";
                         if (p.ModuleComponentId.HasValue || p.ModuleLabel != null) line += $" module: {p.ModuleName ?? p.ModuleLabel}";
                         if (p.SourceName != null && !string.IsNullOrWhiteSpace(p.SourceName)) line += $" via {p.SourceName}";
+                        if (p.UntaggedVlanId is int uv) line += $" [untagged {vlanTag.GetValueOrDefault(uv)}]";
+                        if (p.TaggedVlanIds.Count > 0) line += $" [tagged {string.Join(",", p.TaggedVlanIds.Select(t => vlanTag.GetValueOrDefault(t)).OrderBy(t => t))}]";
                         if (linkOf.TryGetValue(p.Id, out var l))
                         {
                             var o = ports.GetValueOrDefault(l.PortAId == p.Id ? l.PortBId : l.PortAId);
                             var on = o != null ? nodes.GetValueOrDefault(o.NodeId) : null;
-                            line += $" -> {on?.DisplayName ?? "?"} {o?.Name ?? "?"} (link #{l.Id}, {Gb(l.SpeedGb)}{(l.Status == "planned" ? ", planned" : "")})";
+                            line += $" -> {on?.DisplayName ?? "?"} {o?.Name ?? "?"} (link #{l.Id}, {Gb(l.SpeedGb)}{(l.Status == "planned" ? ", planned" : "")}{(l.BendX.HasValue ? $", bend x={l.BendX}" : l.BendY.HasValue ? $", bend y={l.BendY}" : "")})";
                         }
                         else line += " - free";
                         sb.AppendLine(line);
@@ -245,6 +313,20 @@ namespace JunctionRelayServer.Services
                 foreach (var z in g.Zones)
                     sb.AppendLine($"  #{z.Id} {z.Name} | {z.Kind} | {(z.NodeIds.Count == 0 ? "no devices" : string.Join(", ", z.NodeIds.Select(id => $"#{id} {nodes.GetValueOrDefault(id)?.DisplayName ?? "?"}")))}" +
                                   (string.IsNullOrWhiteSpace(z.Notes) ? "" : $" - {z.Notes}"));
+            }
+            if (g.Vlans.Count > 0)
+            {
+                sb.AppendLine("VLANS (lab_vlans vlan=<tag> traces one):");
+                foreach (var v in g.Vlans)
+                    sb.AppendLine("  " + VlanLine(v, g, nodes));
+            }
+            var styled = (await scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Spaces>().GetAllSpacesAsync())
+                .Where(sp => sp.FrameColor != null || sp.FrameWidth != null || sp.FillColor != null).ToList();
+            if (styled.Count > 0)
+            {
+                sb.AppendLine("FRAME STYLES (lab_update_space frameColor / frameWidth / fillColor; unset = theme default):");
+                foreach (var sp in styled)
+                    sb.AppendLine($"  {sp.Name}: outline {sp.FrameColor ?? "default"} {(sp.FrameWidth?.ToString() ?? "default")}px, fill {sp.FillColor ?? "default"}");
             }
             if (g.Margins.Count > 0)
             {
@@ -282,10 +364,12 @@ namespace JunctionRelayServer.Services
             [Description("Canvas x of the card's top-left, in pixels (rounded to the 20px grid).")] int? x = null,
             [Description("Canvas y of the card's top-left, in pixels (rounded to the 20px grid).")] int? y = null,
             [Description("Notes.")] string? notes = null,
-            [Description("true: add the ports its spec has and it lacks.")] bool? syncPorts = null)
+            [Description("true: add the ports its spec has and it lacks.")] bool? syncPorts = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
             string? T(string? v, string? old) => v == null ? old : (v.Trim() == "" ? null : v.Trim());
             Model_Lab_NetworkNode n;
             if (id.HasValue)
@@ -353,7 +437,11 @@ namespace JunctionRelayServer.Services
                      "only the fields you pass change. Omit id to add, with node (its id or name) and name. media: rj45, sfp " +
                      "(SFP+), sfp28, qsfp or other. speed in Gb/s (2.5, 10). side: the card edge it is drawn on (left, right, " +
                      "top, bottom); position: order along that edge. module: the part fitted in an SFP cage - a Lab component id " +
-                     "or name (an SFP+ to RJ45 transceiver), or moduleLabel when it is not in the Lab. Empty string clears.")]
+                     "or name (an SFP+ to RJ45 transceiver), or moduleLabel when it is not in the Lab. Empty string clears; " +
+                     "clearModule=true removes both. swapWith: another port on the same device - the two trade edge and order " +
+                     "(what lab_network_check suggests when two lines from one edge cross). VLANs (by tag or name): untaggedVlan " +
+                     "makes it an access port on that VLAN (empty string clears); taggedVlans REPLACES the tagged list (trunk), " +
+                     "addTagged and removeTagged edit it, comma separated. A VLAN along a whole path is quicker with lab_vlan_path.")]
         public async Task<string> LabSetNetworkPortAsync(
             [Description("Port id to change; omit to add.")] int? id = null,
             [Description("Add: the device, by node id or name.")] string? node = null,
@@ -364,11 +452,33 @@ namespace JunctionRelayServer.Services
             [Description("Order along that edge.")] int? position = null,
             [Description("Module fitted in the cage: a Lab component id or name; empty string removes it.")] string? module = null,
             [Description("A module that is not in the Lab, as text; empty string clears.")] string? moduleLabel = null,
-            [Description("Notes.")] string? notes = null)
+            [Description("Notes.")] string? notes = null,
+            [Description("true: remove the fitted module (component and label).")] bool? clearModule = null,
+            [Description("A port id on the same device to trade edge and order with.")] int? swapWith = null,
+            [Description("The VLAN it carries untagged (access), by tag or name; empty string clears.")] string? untaggedVlan = null,
+            [Description("VLANs it carries tagged (trunk), comma separated: the whole list; empty string clears.")] string? taggedVlans = null,
+            [Description("Tagged VLANs to add, comma separated.")] string? addTagged = null,
+            [Description("Tagged VLANs to remove, comma separated.")] string? removeTagged = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
             string? T(string? v, string? old) => v == null ? old : (v.Trim() == "" ? null : v.Trim());
+            if (swapWith.HasValue)
+            {
+                if (!id.HasValue) return "swapWith needs id (the other port).";
+                if (swapWith == id) return "A port cannot swap with itself.";
+                if (new object?[] { node, name, media, speed, side, position, module, moduleLabel, notes, clearModule, untaggedVlan, taggedVlans, addTagged, removeTagged }.Any(v => v != null))
+                    return "swapWith only trades the two ports' edge and order - make other changes in a separate call.";
+                var a = await db.GetPortAsync(id.Value);
+                var b = await db.GetPortAsync(swapWith.Value);
+                if (a == null || b == null) return $"No port #{(a == null ? id : swapWith)}.";
+                if (a.NodeId != b.NodeId) return "Both ports must be on the same device.";
+                await db.SaveLayoutAsync(new Model_Lab_NetworkLayout { Ports = {
+                    new() { Id = a.Id, Side = b.Side, Position = b.Position }, new() { Id = b.Id, Side = a.Side, Position = a.Position } } });
+                return $"Swapped port #{a.Id} {a.Name} ({b.Side} {b.Position} now) and #{b.Id} {b.Name} ({a.Side} {a.Position} now).";
+            }
             Model_Lab_NetworkPort p;
             if (id.HasValue) p = await db.GetPortAsync(id.Value) ?? throw new InvalidOperationException($"No port #{id}.");
             else
@@ -401,28 +511,72 @@ namespace JunctionRelayServer.Services
                 }
             }
             p.ModuleLabel = T(moduleLabel, p.ModuleLabel);
+            if (clearModule == true) { p.ModuleComponentId = null; p.ModuleLabel = null; }
             p.Notes = T(notes, p.Notes);
             if (await db.InvalidPortAsync(p) is string why) return why;
-            if (id.HasValue) { await db.UpdatePortAsync(p); return $"Updated port #{p.Id} {p.Name}."; }
-            var newId = await db.CreatePortAsync(p);
-            return $"Added port #{newId} {p.Name} ({p.Media} {Gb(p.SpeedGb)}, {p.Side} {p.Position}).";
+            // VLANs: worked out before anything is written, so a bad tag changes nothing
+            Model_Lab_NetworkPortVlans? vl = null;
+            if (new[] { untaggedVlan, taggedVlans, addTagged, removeTagged }.Any(v => v != null))
+            {
+                // every name or tag resolved first: the first that matches no single VLAN is the answer
+                var all = await db.GetVlansAsync();
+                var wrong = new List<string>();
+                List<int> Vids(string? v) => (v ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(part =>
+                {
+                    var hits = int.TryParse(part, out var t) ? all.Where(x => x.Tag == t).ToList()
+                        : all.Where(x => x.Name.Equals(part, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (hits.Count != 1) wrong.Add(hits.Count == 0 ? $"No VLAN matches '{part}' (lab_set_vlan adds one)." : $"'{part}' matches VLANs {string.Join(", ", hits.Select(h => h.Tag))} - give the tag.");
+                    return hits.Count == 1 ? hits[0].Id : 0;
+                }).Distinct().ToList();
+                vl = new Model_Lab_NetworkPortVlans { UntaggedVlanId = p.UntaggedVlanId, TaggedVlanIds = p.TaggedVlanIds.ToList() };
+                if (untaggedVlan != null) vl.UntaggedVlanId = untaggedVlan.Trim() == "" ? null : Vids(untaggedVlan).FirstOrDefault();
+                if (taggedVlans != null) vl.TaggedVlanIds = Vids(taggedVlans);
+                if (addTagged != null) vl.TaggedVlanIds = vl.TaggedVlanIds.Concat(Vids(addTagged).Where(x => !vl.TaggedVlanIds.Contains(x))).ToList();
+                if (removeTagged != null) { var minus = Vids(removeTagged); vl.TaggedVlanIds = vl.TaggedVlanIds.Where(x => !minus.Contains(x)).ToList(); }
+                if (wrong.Count > 0) return wrong[0];
+                if (await db.InvalidPortVlansAsync(vl) is string vwhy) return vwhy;
+            }
+            int portId;
+            if (id.HasValue) { await db.UpdatePortAsync(p); portId = p.Id; }
+            else portId = await db.CreatePortAsync(p);
+            var vlanNote = "";
+            if (vl != null)
+            {
+                await db.SetPortVlansAsync(portId, vl);
+                var tags = (await db.GetVlansAsync()).ToDictionary(v => v.Id, v => v.Tag);
+                vlanNote = $" VLANs: untagged {(vl.UntaggedVlanId is int u ? tags.GetValueOrDefault(u).ToString() : "none")}, tagged " +
+                           $"{(vl.TaggedVlanIds.Count == 0 ? "none" : string.Join(",", vl.TaggedVlanIds.Select(t => tags.GetValueOrDefault(t)).OrderBy(t => t)))}.";
+            }
+            return id.HasValue ? $"Updated port #{p.Id} {p.Name}.{vlanNote}" : $"Added port #{portId} {p.Name} ({p.Media} {Gb(p.SpeedGb)}, {p.Side} {p.Position}).{vlanNote}";
         }
 
         [McpServerTool(Name = "lab_connect")]
         [Description("Link two ports on the Homelab network page, or change a link. from/to: a port id, or 'Device:Port' " +
                      "by name (e.g. 'S762 Switch:10G-1'). status: live or planned (planned draws dashed). A port has at " +
-                     "most one link. Pass id (from lab_network) to change an existing link's status, notes or ends.")]
+                     "most one link. Pass id (from lab_network) to change an existing link's status, notes or ends. " +
+                     "bendX pins where a kinked line turns: it leaves each tab straight out, runs across to x = bendX " +
+                     "(canvas px, on the 10px grid) and along it between the two (what dragging the line's vertical piece " +
+                     "in Edit layout does); bendY does the same for a horizontal piece at y = bendY. One or the other; " +
+                     "clearBend=true routes it automatically again.")]
         public async Task<string> LabConnectAsync(
             [Description("Link id to change; omit to create.")] int? id = null,
             [Description("One end: port id or 'Device:Port'.")] string? from = null,
             [Description("The other end: port id or 'Device:Port'.")] string? to = null,
             [Description("live or planned.")] string? status = null,
-            [Description("Notes.")] string? notes = null)
+            [Description("Notes.")] string? notes = null,
+            [Description("Pin the line's vertical run at this canvas x (rounded to the 10px grid).")] int? bendX = null,
+            [Description("Pin the line's horizontal run at this canvas y (rounded to the 10px grid).")] int? bendY = null,
+            [Description("true: drop the pinned bend; the line is routed automatically.")] bool? clearBend = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
             var nodes = await db.GetNodesAsync();
             var ports = await db.GetPortsAsync();
+            int? bend = clearBend == true ? null : bendX.HasValue ? (int)Math.Round(bendX.Value / 10.0) * 10 : null;
+            int? bendAtY = clearBend == true || bendX.HasValue ? null : bendY.HasValue ? (int)Math.Round(bendY.Value / 10.0) * 10 : null;
+            bool setBend = clearBend == true || bendX.HasValue || bendY.HasValue;
             (int? Id, string? Error) Port(string v)
             {
                 var t = v.Trim();
@@ -448,11 +602,18 @@ namespace JunctionRelayServer.Services
             if (status != null) l.Status = status.Trim();
             if (notes != null) l.Notes = notes.Trim() == "" ? null : notes.Trim();
             if (await db.InvalidLinkAsync(l) is string why) return why;
-            if (id.HasValue) { await db.UpdateLinkAsync(l); return $"Updated link #{l.Id} ({l.Status})."; }
+            string Bend() => !setBend ? "" : bend.HasValue ? $", bend at x={bend}" : bendAtY.HasValue ? $", bend at y={bendAtY}" : ", routed automatically";
+            if (id.HasValue)
+            {
+                await db.UpdateLinkAsync(l);
+                if (setBend) await db.SetLinkBendAsync(l.Id, bend, bendAtY);
+                return $"Updated link #{l.Id} ({l.Status}{Bend()}).";
+            }
             var newId = await db.CreateLinkAsync(l);
+            if (setBend) await db.SetLinkBendAsync(newId, bend, bendAtY);
             var a = ports.First(p => p.Id == l.PortAId); var b = ports.First(p => p.Id == l.PortBId);
             var speed = a.SpeedGb.HasValue && b.SpeedGb.HasValue ? Math.Min(a.SpeedGb.Value, b.SpeedGb.Value) : a.SpeedGb ?? b.SpeedGb;
-            return $"Linked {nodes.First(n => n.Id == a.NodeId).DisplayName} {a.Name} to {nodes.First(n => n.Id == b.NodeId).DisplayName} {b.Name} (link #{newId}, {Gb(speed)}, {l.Status}).";
+            return $"Linked {nodes.First(n => n.Id == a.NodeId).DisplayName} {a.Name} to {nodes.First(n => n.Id == b.NodeId).DisplayName} {b.Name} (link #{newId}, {Gb(speed)}, {l.Status}{Bend()}).";
         }
 
         [McpServerTool(Name = "lab_set_network_zone")]
@@ -468,10 +629,12 @@ namespace JunctionRelayServer.Services
             [Description("Node ids, comma separated: the whole device list.")] string? nodes = null,
             [Description("Node ids to add, comma separated (taken out of any other zone).")] string? add = null,
             [Description("Node ids to remove, comma separated.")] string? remove = null,
-            [Description("Notes; empty string clears them.")] string? notes = null)
+            [Description("Notes; empty string clears them.")] string? notes = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
             List<int>? Ids(string? v)
             {
                 if (v == null) return null;
@@ -505,22 +668,360 @@ namespace JunctionRelayServer.Services
 
         [McpServerTool(Name = "lab_delete_network")]
         [Description("Delete from the Homelab network page by id (from lab_network). kind: node (also deletes its ports and " +
-                     "their links), port (also deletes its link), link, or zone (its devices stay). The Lab machine or " +
+                     "their links), port (also deletes its link), link, zone (its devices stay) or vlan (by its id from lab_vlans; " +
+                     "every port drops it). The Lab machine or " +
                      "component itself is never touched.")]
         public async Task<string> LabDeleteNetworkAsync(
-            [Description("node, port, link or zone.")] string kind,
-            [Description("Its id.")] int id)
+            [Description("node, port, link, zone or vlan.")] string kind,
+            [Description("Its id.")] int id,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
             return kind.Trim().ToLowerInvariant() switch
             {
                 "node" => await db.DeleteNodeAsync(id) ? $"Deleted network node #{id} with its ports and links." : $"No network node #{id}.",
                 "port" => await db.DeletePortAsync(id) ? $"Deleted port #{id} and its link." : $"No port #{id}.",
                 "link" => await db.DeleteLinkAsync(id) ? $"Deleted link #{id}." : $"No link #{id}.",
                 "zone" => await db.DeleteZoneAsync(id) ? $"Deleted zone #{id}; its devices stay on the page." : $"No zone #{id}.",
-                _ => "kind must be node, port, link or zone.",
+                "vlan" => await db.DeleteVlanAsync(id) ? $"Deleted VLAN #{id}; no port carries it now." : $"No VLAN #{id}.",
+                _ => "kind must be node, port, link, zone or vlan.",
             };
+        }
+
+        // ------------------------------------------------------------------
+        // THE NETWORK PAGE'S LAYOUT, WITHOUT A BROWSER. The page's own geometry, router and checks run on the
+        // server (Service_Lab_Network_Engine), so these see exactly what the page draws.
+        // ------------------------------------------------------------------
+
+        private static string ProblemLines(IEnumerable<Model_Lab_NetworkProblem> ps) =>
+            string.Join("\n", ps.Select(p => $"  [{p.Kind}] {p.Text}{(p.Fix != null ? $" -> {p.Fix}" : "")}"));
+
+        [McpServerTool(Name = "lab_network_check")]
+        [Description("Check the Homelab network page's LAYOUT the way the page draws it, no browser needed: devices on top of " +
+                     "each other or over a frame they are not in, frames overlapping, a zone outline poking out of its frame, a " +
+                     "line running over a device, port or label, a line hugging a frame edge, two lines from one card edge " +
+                     "crossing (swap the ports), same-size racks drawn differently, titles too long for their card. Each problem " +
+                     "says what would fix it. Also the VLAN gaps ([vlan]): a link carrying a VLAN at one end only or tagged at one end " +
+                     "and untagged at the other, a device on a VLAN cut off from its gateway. geometry=true adds every frame, card and " +
+                     "zone box and each line's path (canvas px).")]
+        public async Task<string> LabNetworkCheckAsync(
+            [Description("true: also list frame, card and zone boxes and line paths.")] bool geometry = false,
+            [Description("true: check as drawn with free ports shown (cards are wider).")] bool showFree = false,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var netDb = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(netDb, plan) is string planError) return planError;
+            var g = await netDb.GetGraphAsync();
+            var r = await scope.ServiceProvider.GetRequiredService<Service_Lab_Network_Engine>().RunAsync(g, "check", null, geometry, showFree);
+            var sb = new StringBuilder();
+            sb.AppendLine(r.Problems.Count == 0 ? "No layout problems." : $"{r.Problems.Count} layout problem(s):\n{ProblemLines(r.Problems)}");
+            if (g.Vlans.Count > 0)
+                sb.AppendLine(g.VlanProblems.Count == 0 ? "No VLAN gaps." : $"{g.VlanProblems.Count} VLAN problem(s):\n{ProblemLines(g.VlanProblems)}");
+            if (geometry)
+            {
+                string Box(Model_Lab_NetworkEngineResult.EngineRect b) => $"{b.X:0},{b.Y:0} {b.W:0}x{b.H:0}";
+                sb.AppendLine($"MAP: {Box(r.Bounds)}");
+                sb.AppendLine("FRAMES:");
+                foreach (var f in r.Frames ?? new()) sb.AppendLine($"  {new string(' ', f.Depth * 2)}{f.Name} (space {f.SpaceId}) {Box(f)}");
+                sb.AppendLine("CARDS:");
+                foreach (var c in r.Cards ?? new()) sb.AppendLine($"  #{c.Id} {c.Name} {Box(c)}");
+                if (r.Zones is { Count: > 0 }) { sb.AppendLine("ZONES:"); foreach (var z in r.Zones) sb.AppendLine($"  zone {z.Id} {z.Name} {Box(z)}"); }
+                sb.AppendLine("LINES:");
+                foreach (var l in r.Routes ?? new()) sb.AppendLine($"  link #{l.Id}: {string.Join(" ", l.Points.Select(pt => $"{pt.X:0},{pt.Y:0}"))}");
+            }
+            return sb.ToString().TrimEnd();
+        }
+
+        [McpServerTool(Name = "lab_network_arrange")]
+        [Description("Tidy the Homelab network page's layout: clears what lab_network_check finds by small changes, keeping a " +
+                     "change only when the whole map checks better - hand-grown rack edges that make twin racks differ go, ports " +
+                     "turn to face the device they link to and are ordered so a card's own lines do not cross, a device moves " +
+                     "the shortest way off another device or a frame it is not in, crossing ports swap. Devices stay roughly " +
+                     "where they are. A DRY RUN unless apply=true: it lists the steps, the problems before and after, and the " +
+                     "changes; apply=true saves them (the same save as the page's Edit layout).")]
+        public async Task<string> LabNetworkArrangeAsync(
+            [Description("true: save the changes. Default false: only report them.")] bool apply = false,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
+            var g = await db.GetGraphAsync();
+            var r = await scope.ServiceProvider.GetRequiredService<Service_Lab_Network_Engine>().RunAsync(g, "arrange");
+            var a = r.Arrange ?? throw new InvalidOperationException("The layout engine returned no arrangement.");
+            var names = g.Nodes.ToDictionary(n => n.Id, n => n.DisplayName ?? $"#{n.Id}");
+            var ports = g.Ports.ToDictionary(p => p.Id);
+            var sb = new StringBuilder();
+            sb.AppendLine($"Before: {a.Before.Count} problem(s). After: {r.Problems.Count}.");
+            if (a.Steps.Count > 0) { sb.AppendLine("STEPS:"); foreach (var st in a.Steps) sb.AppendLine($"  {st}"); }
+            var p = a.Patch;
+            if (p.Nodes.Count + p.Ports.Count + p.Margins.Count == 0) sb.AppendLine("Nothing to change.");
+            else
+            {
+                sb.AppendLine("CHANGES:");
+                foreach (var n in p.Nodes) sb.AppendLine($"  move #{n.Id} {names.GetValueOrDefault(n.Id)} to {n.X},{n.Y}");
+                foreach (var pt in p.Ports.Where(x => ports.ContainsKey(x.Id)))
+                {
+                    var o = ports[pt.Id];
+                    if (o.Side != pt.Side || o.Position != pt.Position)
+                        sb.AppendLine($"  port #{pt.Id} {names.GetValueOrDefault(o.NodeId)} {o.Name}: {o.Side} {o.Position} -> {pt.Side} {pt.Position}");
+                }
+                foreach (var m in p.Margins) sb.AppendLine($"  {m.Key} grown edges -> {m.GrowLeft}/{m.GrowTop}/{m.GrowRight}/{m.GrowBottom}");
+            }
+            if (r.Problems.Count > 0) sb.AppendLine($"STILL TO FIX:\n{ProblemLines(r.Problems)}");
+            if (apply && p.Nodes.Count + p.Ports.Count + p.Margins.Count > 0)
+            {
+                await db.SaveLayoutAsync(p);
+                sb.AppendLine("Saved.");
+            }
+            else if (!apply) sb.AppendLine("Dry run - nothing saved. apply=true saves these changes.");
+            return sb.ToString().TrimEnd();
+        }
+
+        [McpServerTool(Name = "lab_set_frame")]
+        [Description("Grow or shrink a frame (a Lab Space's box) or a zone outline on the Homelab network page - what dragging " +
+                     "its edges in Edit layout does. A frame is drawn around its devices; these are the extra pixels past that " +
+                     "box on each edge (never inside it). Give space (name or id) or zone (id). left/top/right/bottom set an " +
+                     "edge's extra pixels; reset=true sets all four to 0; sameAs=<another space> grows or shrinks right and " +
+                     "bottom so this frame is drawn exactly that frame's size (as the page draws it by default, free ports hidden). " +
+                     "Racks of the same size in the same room are " +
+                     "already drawn the same size - reset their grown edges rather than matching them by hand.")]
+        public async Task<string> LabSetFrameAsync(
+            [Description("The frame: a Lab Space name or id.")] string? space = null,
+            [Description("Or a zone outline, by zone id.")] int? zone = null,
+            [Description("Extra pixels past the left edge.")] int? left = null,
+            [Description("Extra pixels past the top edge.")] int? top = null,
+            [Description("Extra pixels past the right edge.")] int? right = null,
+            [Description("Extra pixels past the bottom edge.")] int? bottom = null,
+            [Description("true: all four edges back to 0.")] bool? reset = null,
+            [Description("Another Lab Space whose drawn size this frame should match.")] string? sameAs = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
+            if ((space == null) == (zone == null)) return "Give space or zone (one of them).";
+            int? spaceId = null;
+            if (space != null)
+            {
+                var hits = await db.FindSpacesAsync(space);
+                if (hits.Count != 1) return hits.Count == 0 ? $"No Lab Space matches '{space}'." : $"'{space}' matches {string.Join(", ", hits.Select(h => h.Name))} - be exact.";
+                spaceId = hits[0].Id;
+            }
+            var key = spaceId.HasValue ? $"space:{spaceId}" : $"zone:{zone}";
+            var g = await db.GetGraphAsync();
+            var cur = g.Margins.FirstOrDefault(m => m.Key == key) ?? new Model_Lab_NetworkMargin { Key = key };
+            var m = new Model_Lab_NetworkMargin { Key = key, GrowLeft = cur.GrowLeft, GrowTop = cur.GrowTop, GrowRight = cur.GrowRight, GrowBottom = cur.GrowBottom };
+            if (reset == true) { m.GrowLeft = m.GrowTop = m.GrowRight = m.GrowBottom = 0; }
+            if (left.HasValue) m.GrowLeft = left.Value;
+            if (top.HasValue) m.GrowTop = top.Value;
+            if (right.HasValue) m.GrowRight = right.Value;
+            if (bottom.HasValue) m.GrowBottom = bottom.Value;
+            if (sameAs != null)
+            {
+                if (!spaceId.HasValue) return "sameAs works on a space's frame.";
+                var other = await db.FindSpacesAsync(sameAs);
+                if (other.Count != 1) return other.Count == 0 ? $"No Lab Space matches '{sameAs}'." : $"'{sameAs}' matches {string.Join(", ", other.Select(h => h.Name))} - be exact.";
+                var engine = scope.ServiceProvider.GetRequiredService<Service_Lab_Network_Engine>();
+                var r = await engine.RunAsync(g, "check", new Model_Lab_NetworkLayout { Margins = { m } }, geometry: true);
+                var me = r.Frames?.FirstOrDefault(f => f.SpaceId == spaceId);
+                var them = r.Frames?.FirstOrDefault(f => f.SpaceId == other[0].Id);
+                if (me == null || them == null) return $"{(me == null ? space : sameAs)} has no frame on the page (no devices in it).";
+                m.GrowRight += (int)Math.Round(them.W - me.W);
+                m.GrowBottom += (int)Math.Round(them.H - me.H);
+                if (m.GrowRight < 0 || m.GrowBottom < 0)
+                    return $"{me.Name} cannot be drawn as small as {them.Name} {(m.GrowRight < 0 ? "across" : "down")} - its devices need the room. Grow {them.Name} (lab_set_frame space=\"{them.Name}\" right= / bottom=) instead.";
+            }
+            if (m.GrowLeft < 0 || m.GrowTop < 0 || m.GrowRight < 0 || m.GrowBottom < 0) return "Grown edges cannot be negative - a frame is never drawn inside its devices.";
+            await db.SaveLayoutAsync(new Model_Lab_NetworkLayout { Margins = { m } });
+            return $"{key} grown edges now {m.GrowLeft}/{m.GrowTop}/{m.GrowRight}/{m.GrowBottom} (left/top/right/bottom).";
+        }
+
+        // ------------------------------------------------------------------
+        // VLANS ON THE NETWORK PAGE. Membership lives on ports (what the switch config is); a link carries a VLAN
+        // when both ends do, and a VLAN's path is traced from its gateway (pfSense) along those links.
+        // ------------------------------------------------------------------
+
+        private static string VlanLine(Model_Lab_NetworkVlan v, Model_Lab_NetworkGraph g, Dictionary<int, Model_Lab_NetworkNode> nodes)
+        {
+            var on = g.Ports.Where(p => Service_Database_Manager_Lab_Network.Carries(p, v.Id)).ToList();
+            var bits = new List<string> { $"#{v.Id} VLAN {v.Tag} {v.Name}", v.Color };
+            if (!string.IsNullOrWhiteSpace(v.Subnet)) bits.Add(v.Subnet!);
+            bits.Add(v.GatewayNodeId is int gw ? $"gateway #{gw} {nodes.GetValueOrDefault(gw)?.DisplayName ?? "?"}" : "no gateway set");
+            bits.Add($"{on.Count(p => p.UntaggedVlanId == v.Id)} untagged / {on.Count(p => p.UntaggedVlanId != v.Id)} tagged port(s) on {on.Select(p => p.NodeId).Distinct().Count()} device(s)");
+            if (!string.IsNullOrWhiteSpace(v.Notes)) bits.Add($"- {v.Notes}");
+            return string.Join(" | ", bits);
+        }
+
+        [McpServerTool(Name = "lab_vlans")]
+        [Description("Read the VLANs on the Homelab network page. Without vlan: each VLAN (id, tag, name, colour, subnet, gateway, " +
+                     "how many ports carry it). With vlan (tag or name): its PATH as the page highlights it - a tree from the gateway " +
+                     "(pfSense) through the switches to the end devices, each hop with both ports and how each carries it (untagged = " +
+                     "access, tagged = trunk), then the devices on it that no chain of links carrying it reaches, and its gaps.")]
+        public async Task<string> LabVlansAsync(
+            [Description("One VLAN to trace, by tag or name.")] string? vlan = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
+            var g = await db.GetGraphAsync();
+            var nodes = g.Nodes.ToDictionary(n => n.Id);
+            if (g.Vlans.Count == 0) return "No VLANs yet. Add one with lab_set_vlan (tag, name, color, gateway), then lay it with lab_vlan_path.";
+            var sb = new StringBuilder();
+            if (vlan == null)
+            {
+                foreach (var x in g.Vlans) sb.AppendLine(VlanLine(x, g, nodes));
+                return sb.ToString().TrimEnd();
+            }
+            var hits = await db.FindVlansAsync(vlan);
+            if (hits.Count != 1) return hits.Count == 0 ? $"No VLAN matches '{vlan}'." : $"'{vlan}' matches VLANs {string.Join(", ", hits.Select(h => h.Tag))} - give the tag.";
+            var v = hits[0];
+            var ports = g.Ports.ToDictionary(p => p.Id);
+            var links = g.Links.ToDictionary(l => l.Id);
+            string Dev(int id) => nodes.GetValueOrDefault(id)?.DisplayName ?? $"node #{id}";
+            string End(int portId) => ports.TryGetValue(portId, out var p) ? $"{Dev(p.NodeId)} {p.Name} ({Service_Database_Manager_Lab_Network.ModeOf(p, v.Id)})" : "?";
+            sb.AppendLine(VlanLine(v, g, nodes));
+            var carriers = g.Ports.Where(p => Service_Database_Manager_Lab_Network.Carries(p, v.Id)).Select(p => p.NodeId).Distinct().OrderBy(id => id).ToList();
+            var use = Service_Database_Manager_Lab_Network.CarriesLink(g, v.Id);
+            var shown = new HashSet<int>();
+            void Tree(int start, string title)
+            {
+                var reach = Service_Database_Manager_Lab_Network.Reach(g, start, use);
+                sb.AppendLine(title);
+                void Walk(int at, int depth)
+                {
+                    shown.Add(at);
+                    foreach (var (child, how) in reach.Where(kv => kv.Value.From == at).OrderBy(kv => kv.Key))
+                    {
+                        var l = links[how.LinkId!.Value];
+                        var (near, far) = ports.GetValueOrDefault(l.PortAId)?.NodeId == at ? (l.PortAId, l.PortBId) : (l.PortBId, l.PortAId);
+                        sb.AppendLine($"{new string(' ', 2 + depth * 2)}-> #{child} {Dev(child)}: {End(near)} = {End(far)}, link #{l.Id}{(l.Status == "planned" ? " planned" : "")}");
+                        Walk(child, depth + 1);
+                    }
+                }
+                sb.AppendLine($"  #{start} {Dev(start)}");
+                Walk(start, 1);
+            }
+            if (v.GatewayNodeId is int gw && nodes.ContainsKey(gw)) Tree(gw, $"PATH FROM THE GATEWAY {Dev(gw)}:");
+            else if (carriers.Count > 0) Tree(carriers[0], $"PATH (no gateway set - lab_set_vlan gateway=; traced from {Dev(carriers[0])}):");
+            var cut = carriers.Where(n => !shown.Contains(n)).ToList();
+            if (cut.Count > 0)
+            {
+                sb.AppendLine("ON IT BUT NOT JOINED TO THAT PATH:");
+                foreach (var n in cut)
+                    sb.AppendLine($"  #{n} {Dev(n)}: {string.Join(", ", g.Ports.Where(p => p.NodeId == n && Service_Database_Manager_Lab_Network.Carries(p, v.Id)).Select(p => End(p.Id)))}");
+            }
+            if (carriers.Count == 0) sb.AppendLine("No port carries it yet - lab_vlan_path lays it from the gateway to its devices.");
+            var gaps = g.VlanProblems.Where(pr => pr.Text.Contains($"VLAN {v.Tag} (")).ToList();
+            if (gaps.Count > 0) sb.AppendLine($"GAPS:\n{ProblemLines(gaps)}");
+            return sb.ToString().TrimEnd();
+        }
+
+        [McpServerTool(Name = "lab_set_vlan")]
+        [Description("Add or change a VLAN on the Homelab network page. tag 1-4094 (unique), name, color (#rrggbb - its path and " +
+                     "devices are drawn in it), subnet ('10.0.30.0/24'), gateway: the device its interface lives on (pfSense), by node " +
+                     "id or name - the path is traced from there. Pass id (from lab_vlans) to change one: only the fields you pass " +
+                     "change; empty string clears subnet, gateway or notes. Then put it on ports: lab_vlan_path along a path, or " +
+                     "lab_set_network_port untaggedVlan / addTagged one port at a time. Delete: lab_delete_network kind=vlan.")]
+        public async Task<string> LabSetVlanAsync(
+            [Description("VLAN id to change; omit to create.")] int? id = null,
+            [Description("The 802.1Q tag, 1-4094.")] int? tag = null,
+            [Description("Its name, e.g. 'IoT'.")] string? name = null,
+            [Description("Colour, #rrggbb.")] string? color = null,
+            [Description("Subnet, e.g. '10.0.30.0/24'; empty string clears.")] string? subnet = null,
+            [Description("The device its gateway interface is on (pfSense), by node id or name; empty string clears.")] string? gateway = null,
+            [Description("Notes; empty string clears.")] string? notes = null,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
+            string? T(string? v, string? old) => v == null ? old : (v.Trim() == "" ? null : v.Trim());
+            Model_Lab_NetworkVlan v;
+            if (id.HasValue) v = await db.GetVlanAsync(id.Value) ?? throw new InvalidOperationException($"No VLAN #{id}.");
+            else
+            {
+                if (!tag.HasValue || string.IsNullOrWhiteSpace(name)) return "Creating a VLAN needs tag and name.";
+                v = new Model_Lab_NetworkVlan();
+            }
+            if (tag.HasValue) v.Tag = tag.Value;
+            if (name != null) v.Name = name.Trim();
+            if (color != null) v.Color = color.Trim().ToLowerInvariant();
+            v.Subnet = T(subnet, v.Subnet);
+            v.Notes = T(notes, v.Notes);
+            if (gateway != null)
+            {
+                if (gateway.Trim() == "") v.GatewayNodeId = null;
+                else
+                {
+                    var (nid, err) = await NodeOf(db, gateway);
+                    if (err != null) return err;
+                    v.GatewayNodeId = nid;
+                }
+            }
+            if (await db.InvalidVlanAsync(v) is string why) return why;
+            if (id.HasValue) await db.UpdateVlanAsync(v);
+            else v.Id = await db.CreateVlanAsync(v);
+            return $"{(id.HasValue ? "Updated" : "Added")} VLAN #{v.Id}: tag {v.Tag} {v.Name} ({v.Color}){(v.GatewayNodeId.HasValue ? $", gateway node #{v.GatewayNodeId}" : ", no gateway yet")}.";
+        }
+
+        // A network node by id or display name (exact first, then contains).
+        private static async Task<(int? Id, string? Error)> NodeOf(Service_Database_Manager_Lab_Network db, string text)
+        {
+            var nodes = await db.GetNodesAsync();
+            var t = text.Trim();
+            if (int.TryParse(t.TrimStart('#'), out var nid)) return nodes.Any(n => n.Id == nid) ? (nid, null) : (null, $"No network node #{nid}.");
+            var hit = nodes.Where(x => (x.DisplayName ?? "").Equals(t, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hit.Count == 0) hit = nodes.Where(x => (x.DisplayName ?? "").Contains(t, StringComparison.OrdinalIgnoreCase)).ToList();
+            return hit.Count == 1 ? (hit[0].Id, null)
+                : (null, hit.Count == 0 ? $"No network node matches '{text}'." : $"'{text}' matches {string.Join(", ", hit.Select(h => $"#{h.Id} {h.DisplayName}"))} - pass the id.");
+        }
+
+        [McpServerTool(Name = "lab_vlan_path")]
+        [Description("Lay a VLAN along the links from a start device (default: the VLAN's gateway, pfSense; or a switch) to one or " +
+                     "more end devices, so it need not be set port by port. Each end device is reached by the shortest chain of " +
+                     "lab_connect links (live or planned): every port on the way carries it TAGGED (trunk), the last hop - the end " +
+                     "device's port and the switch port facing it - UNTAGGED (access) unless tagged=true. Refused when no path exists " +
+                     "(the gap is named) or when a port would lose another untagged VLAN. A DRY RUN unless apply=true: it lists " +
+                     "each port and what it would carry.")]
+        public async Task<string> LabVlanPathAsync(
+            [Description("The VLAN, by tag or name.")] string vlan,
+            [Description("End devices, comma separated: node ids or names.")] string to,
+            [Description("Start device, node id or name; default the VLAN's gateway.")] string? from = null,
+            [Description("true: the end devices' ports carry it tagged too (a hypervisor, an AP with several SSIDs).")] bool tagged = false,
+            [Description("true: write it. Default false: only list the ports.")] bool apply = false,
+            [Description("Which version of the page: a plan's name or id (lab_network_plans lists them); omit for Deployed.")] string? plan = null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Network>();
+            if (await UsePlanAsync(db, plan) is string planError) return planError;
+            var hits = await db.FindVlansAsync(vlan);
+            if (hits.Count != 1) return hits.Count == 0 ? $"No VLAN matches '{vlan}' (lab_set_vlan adds one)." : $"'{vlan}' matches VLANs {string.Join(", ", hits.Select(h => h.Tag))} - give the tag.";
+            var v = hits[0];
+            int start;
+            if (from != null) { var (nid, err) = await NodeOf(db, from); if (err != null) return err; start = nid!.Value; }
+            else if (v.GatewayNodeId is int gw) start = gw;
+            else return $"VLAN {v.Tag} has no gateway - pass from, or set it with lab_set_vlan gateway=.";
+            var ends = new List<int>();
+            foreach (var part in to.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var (nid, err) = await NodeOf(db, part);
+                if (err != null) return err;
+                ends.Add(nid!.Value);
+            }
+            var r = await db.VlanPathAsync(v.Id, new Model_Lab_NetworkVlanPath { FromNodeId = start, ToNodeIds = ends, Tagged = tagged, Apply = apply });
+            if (r.Error != null) return r.Error;
+            var sb = new StringBuilder();
+            sb.AppendLine($"VLAN {v.Tag} ({v.Name}) over {r.LinkIds.Count} link(s) ({string.Join(", ", r.LinkIds.Select(l => $"#{l}"))}):");
+            foreach (var c in r.Ports) sb.AppendLine($"  {c.Text}");
+            if (r.Conflicts.Count > 0) sb.AppendLine($"CONFLICTS - nothing written:\n{string.Join("\n", r.Conflicts.Select(c => $"  {c}"))}");
+            else if (r.Applied) sb.AppendLine($"Saved: {r.Ports.Count(c => c.Change != "none")} port(s) changed. lab_vlans vlan={v.Tag} shows the path.");
+            else sb.AppendLine("Dry run - nothing saved. apply=true writes it.");
+            return sb.ToString().TrimEnd();
         }
 
         // ------------------------------------------------------------------
@@ -554,7 +1055,7 @@ namespace JunctionRelayServer.Services
                 var values = ParseValues(g.RolesJson);
                 var hits = machines.Where(m => !caught.Contains(m.Id) && values.Any(v => string.Equals(v, GroupFieldOf(m, g.Field), StringComparison.OrdinalIgnoreCase))).ToList();
                 hits.ForEach(m => caught.Add(m.Id));
-                sb.AppendLine($"#{g.Id} {g.Name} [{g.Field} in: {string.Join(" | ", values)}] -> {(hits.Count == 0 ? "(no machines)" : string.Join(", ", hits.Select(m => m.Name)))}");
+                sb.AppendLine($"#{g.Id} {g.Name} [{g.Field} in: {string.Join(" | ", values)}{(g.AppliesTo == "machines" ? "" : $"; applies to {g.AppliesTo}")}] -> {(hits.Count == 0 ? "(no machines)" : string.Join(", ", hits.Select(m => m.Name)))}");
             }
             var rest = machines.Where(m => !caught.Contains(m.Id)).Select(m => m.Name).ToList();
             if (rest.Count > 0) sb.AppendLine($"Not in any group: {string.Join(", ", rest)}");
@@ -572,13 +1073,16 @@ namespace JunctionRelayServer.Services
         [Description("Create or change a Machines page group - no build needed. Omit id to create (name required). field: the " +
                      "machine field it matches - role (default), kind, status, os or location. values: the field values it " +
                      "catches, as a JSON array ('[\"Coding agent · TP head\",\"Coding agent · TP rank 1\"]') or separated by " +
-                     "' | '. position: 1 = first group on the page. Only what you pass changes. The reply lists the machines it now catches.")]
+                     "' | '. position: 1 = first group on the page. appliesTo: machines (default - the Machines page), matrix (the " +
+                     "Benchmarks matrix's 'Columns by group' view folds its machines' columns into one column named after the group) " +
+                     "or both. Only what you pass changes. The reply lists the machines it now catches.")]
         public async Task<string> LabSetMachineGroupAsync(
             [Description("Group id from lab_machine_groups; omit to create.")] int? id = null,
             [Description("Group name, e.g. 'GPU nodes'.")] string? name = null,
             [Description("role, kind, status, os or location.")] string? field = null,
             [Description("Values it catches: a JSON array, or values separated by ' | '.")] string? values = null,
-            [Description("Display position, 1 = first.")] int? position = null)
+            [Description("Display position, 1 = first.")] int? position = null,
+            [Description("machines, matrix or both.")] string? appliesTo = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_MachineGroups>();
@@ -590,6 +1094,12 @@ namespace JunctionRelayServer.Services
                 g = new Model_Lab_MachineGroup { Field = "role", RolesJson = "[]" };
             }
             if (name != null) g.Name = name.Trim();
+            if (appliesTo != null)
+            {
+                var a = appliesTo.Trim().ToLowerInvariant();
+                if (a is not ("machines" or "matrix" or "both")) return "appliesTo must be machines, matrix or both. Nothing was written.";
+                g.AppliesTo = a;
+            }
             if (field != null)
             {
                 var f = field.Trim().ToLowerInvariant();
@@ -620,7 +1130,7 @@ namespace JunctionRelayServer.Services
             var machines = (await scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Machines>().GetAllMachinesAsync()).ToList();
             var vals = ParseValues(g.RolesJson);
             var hits = machines.Where(m => vals.Any(v => string.Equals(v, GroupFieldOf(m, g.Field), StringComparison.OrdinalIgnoreCase))).Select(m => m.Name).ToList();
-            return $"{(id.HasValue ? "Updated" : "Created")} machine group #{gid} {g.Name} [{g.Field} in: {string.Join(" | ", vals)}] - catches {(hits.Count == 0 ? "no machines (check the values against lab_query)" : string.Join(", ", hits))}.";
+            return $"{(id.HasValue ? "Updated" : "Created")} machine group #{gid} {g.Name} [{g.Field} in: {string.Join(" | ", vals)}; applies to {g.AppliesTo}] - catches {(hits.Count == 0 ? "no machines (check the values against lab_query)" : string.Join(", ", hits))}.";
         }
 
         [McpServerTool(Name = "lab_delete_machine_group")]
@@ -849,9 +1359,16 @@ namespace JunctionRelayServer.Services
                 System.Text.Json.JsonSerializer.Serialize(merged), null);
         }
 
+        [McpServerTool(Name = "lab_guide")]
+        [Description("How the Lab and Models pages are populated: the order to add things in, how machines are " +
+                     "named, where a pair's rows go, and the exact match a serving card needs to show its " +
+                     "figures. Read it before building a lab from scratch or when a page shows 'not measured'.")]
+        public string LabGuide() => Service_Lab_MCP_Guide.Text;
+
         [McpServerTool(Name = "lab_briefing")]
         [Description("Homelab summary: every machine with role, status and installed-component count, plus " +
-                     "totals by component type and the spaces. Start here for broad questions.")]
+                     "totals by component type and the spaces. Start here for broad questions; " +
+                     "lab_guide for how the pages are populated.")]
         public async Task<string> LabBriefingAsync()
         {
             using var scope = _scopeFactory.CreateScope();
@@ -2631,7 +3148,8 @@ namespace JunctionRelayServer.Services
                      "already exist under another name - a duplicate splits its parts, serving and " +
                      "benchmarks across two records. ⛔ NOT for a part: a purchase goes through " +
                      "lab_add_from_invoice, and moving that part into the new machine is " +
-                     "lab_move_component. 🔑 Use the name the user gives it.")]
+                     "lab_move_component. 🔑 Use the name the user gives it - a ROLE ('Spark A', 'Rig'), not the box's " +
+                     "manufacturer and model: labels read 'role (tin)', so a tin name prints twice (lab_guide).")]
         public async Task<string> LabAddMachineAsync(
             [Description("Spoken name, e.g. 'Spark'. Must not match an existing machine.")]
             string name,
@@ -2812,10 +3330,23 @@ namespace JunctionRelayServer.Services
             [Description("The space it sits inside, by name (usually a Room, e.g. 'Office'); empty string = top level.")]
             string? parent = null,
             [Description("Display order among spaces, lowest first - rooms and racks on the Rooms tab and frames on the network page left to right.")]
-            int? order = null)
+            int? order = null,
+            [Description("Network page: the frame's outline colour, #rrggbb or #rrggbbaa. Empty string = the theme default.")]
+            string? frameColor = null,
+            [Description("Network page: the frame's outline thickness in px (0.5-12). 0 = the default.")]
+            double? frameWidth = null,
+            [Description("Network page: the frame's background colour, #rrggbb or #rrggbbaa (the last pair is alpha). Empty string = the theme default.")]
+            string? fillColor = null)
         {
             using var scope = _scopeFactory.CreateScope();
             var spacesDb = scope.ServiceProvider.GetRequiredService<Service_Database_Manager_Lab_Spaces>();
+            static bool IsHex(string v) => System.Text.RegularExpressions.Regex.IsMatch(v, "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$");
+            if (frameColor != null && frameColor.Trim() != "" && !IsHex(frameColor.Trim()))
+                return $"frameColor '{frameColor}' is not #rrggbb or #rrggbbaa. Nothing was changed.";
+            if (fillColor != null && fillColor.Trim() != "" && !IsHex(fillColor.Trim()))
+                return $"fillColor '{fillColor}' is not #rrggbb or #rrggbbaa. Nothing was changed.";
+            if (frameWidth.HasValue && frameWidth.Value != 0 && (frameWidth.Value < 0.5 || frameWidth.Value > 12))
+                return $"frameWidth {frameWidth} is outside 0.5-12 px. Nothing was changed.";
 
             var all = (await spacesDb.GetAllSpacesAsync()).ToList();
             var want = (space ?? "").Trim();
@@ -2859,6 +3390,13 @@ namespace JunctionRelayServer.Services
             Set("location", location, () => target.Location, v => target.Location = v);
             Set("status", status, () => target.Status, v => target.Status = v ?? target.Status);
             Set("notes", notes, () => target.Notes, v => target.Notes = v);
+            Set("frame colour", frameColor, () => target.FrameColor, v => target.FrameColor = string.IsNullOrEmpty(v) ? null : v);
+            Set("fill colour", fillColor, () => target.FillColor, v => target.FillColor = string.IsNullOrEmpty(v) ? null : v);
+            if (frameWidth.HasValue && (frameWidth.Value == 0 ? null : frameWidth) != target.FrameWidth)
+            {
+                changes.Add($"frame width {target.FrameWidth?.ToString() ?? "(default)"} -> {(frameWidth.Value == 0 ? "(default)" : frameWidth.Value.ToString())}");
+                target.FrameWidth = frameWidth.Value == 0 ? null : frameWidth;
+            }
             if (order.HasValue && order.Value != target.SortOrder)
             {
                 changes.Add($"order {target.SortOrder} -> {order.Value}");
@@ -2902,7 +3440,8 @@ namespace JunctionRelayServer.Services
                      "tray that is placed in the same space: pass onShelf (that occupant's name, or its component " +
                      "id) and no positionU - they take the shelf's U and sit side by side; heightU is then how tall " +
                      "it stands on the shelf (default 1, never counted as used U). onShelf='' takes it " +
-                     "off the shelf. Say what went where.")]
+                     "off the shelf. Two half-width units in ONE U, neither on the other: place the first, then the " +
+                     "second at the same positionU and heightU with beside=true. Say what went where.")]
         public async Task<string> LabPlaceInSpaceAsync(
             [Description("Space name, full or partial; must match one space.")]
             string space,
@@ -2919,7 +3458,9 @@ namespace JunctionRelayServer.Services
             [Description("planned or installed. New placements default to planned.")]
             string? status = null,
             [Description("What it sits on in that space - a shelf, drawer or tray already placed there, by its name or component id. Empty string takes it off. Not with positionU.")]
-            string? onShelf = null)
+            string? onShelf = null,
+            [Description("true to put it side by side with what is already at exactly this positionU and heightU on this face. Only an exact match shares a U.")]
+            bool beside = false)
         {
             if ((machine == null) == (componentId == null))
                 return "Pass exactly one of machine or componentId. Nothing was placed.";
@@ -3054,6 +3595,7 @@ namespace JunctionRelayServer.Services
                            $"nothing was changed.";
             }
 
+            placement.Beside = beside;
             var problem = await spacesDb.ValidatePlacementAsync(placement);
             if (problem != null) return $"Not placed: {problem}. Nothing was written.";
 

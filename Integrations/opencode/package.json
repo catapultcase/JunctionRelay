@@ -1,0 +1,25 @@
+{
+  "name": "opencode-junctionrelay",
+  "version": "0.1.0",
+  "description": "Makes OpenCode a JunctionRelay integration: providers, models and context windows follow the serving contract.",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "junctionrelay"
+  ]
+}

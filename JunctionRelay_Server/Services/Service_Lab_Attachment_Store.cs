@@ -19,6 +19,8 @@
 
 using System.Security.Cryptography;
 using JunctionRelayServer.Models;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 
 namespace JunctionRelayServer.Services
 {
@@ -43,10 +45,73 @@ namespace JunctionRelayServer.Services
             _storageDir = Path.Combine(dataDirectoryProvider.DataDirectory, "lab", "attachments");
         }
 
+        public const string OctetStream = "application/octet-stream";
+
+        // ⛔ THE ONLY TYPES AN ATTACHMENT IS EVER SERVED INLINE AS. Keyed by extension, never by
+        // the Content-Type the client sent: a stored client type served inline was stored XSS
+        // (upload "x.html" or "x.svg", or claim image/png for it, then open ?inline=true and the
+        // page ran script on this origin). Nothing here can carry script - no text/html, no
+        // image/svg+xml, no XML. Anything not listed is stored and served as an octet-stream
+        // download.
+        private static readonly Dictionary<string, string> SafeInlineTypes =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                [".png"] = "image/png",
+                [".jpg"] = "image/jpeg",
+                [".jpeg"] = "image/jpeg",
+                [".gif"] = "image/gif",
+                [".webp"] = "image/webp",
+                [".pdf"] = "application/pdf",
+                [".txt"] = "text/plain",
+            };
+
+        // The content type to store and serve for a file name: an allow-listed inline type
+        // mapped from its extension, otherwise application/octet-stream.
+        public static string SafeContentType(string? fileName)
+        {
+            var extension = Path.GetExtension(fileName ?? string.Empty);
+            return SafeInlineTypes.TryGetValue(extension, out var type) ? type : OctetStream;
+        }
+
+        // What a download response sends: the content type and whether it may render inline.
+        // Decided from the file name again on every request, so rows stored before this check
+        // (with whatever type the client sent) are served safely too.
+        public static (string ContentType, bool Inline) ServingDecision(string? fileName, bool wantInline)
+        {
+            var type = SafeContentType(fileName);
+            return (type, wantInline && type != OctetStream);
+        }
+
+        // The one way an attachment response is built. Inline only for an allow-listed type;
+        // everything else goes out as an octet-stream with Content-Disposition: attachment.
+        // nosniff on every response so the browser cannot second-guess the type.
+        public static PhysicalFileResult BuildDownload(
+            HttpResponse response, string path, Model_Lab_Attachment attachment, bool wantInline)
+        {
+            response.Headers["X-Content-Type-Options"] = "nosniff";
+            var (type, inline) = ServingDecision(attachment.FileName, wantInline);
+            var result = new PhysicalFileResult(path, type);
+            if (inline)
+            {
+                // No download name keeps the disposition inline, so the browser renders it.
+                response.Headers["Content-Disposition"] = "inline";
+            }
+            else
+            {
+                result.FileDownloadName = string.IsNullOrWhiteSpace(attachment.FileName)
+                    ? attachment.StoredName
+                    : attachment.FileName;
+            }
+            return result;
+        }
+
         // Writes the bytes if this content is new, links them if it is not, and returns the
         // attachment row. Callers validate size/target first — see EnsureStorable.
+        //
+        // ⛔ claimedContentType is the client's word and is NOT stored: the stored type comes
+        // from SafeContentType(fileName). The parameter stays so callers keep one signature.
         public async Task<Model_Lab_Attachment> StoreAsync(
-            byte[] bytes, string fileName, string? contentType,
+            byte[] bytes, string fileName, string? claimedContentType,
             int? componentId, int? machineId, string? kind, string? notes)
         {
             Directory.CreateDirectory(_storageDir);
@@ -75,7 +140,7 @@ namespace JunctionRelayServer.Services
                 Kind = string.IsNullOrWhiteSpace(kind) ? "Invoice" : kind,
                 FileName = Path.GetFileName(fileName),
                 StoredName = storedName,
-                ContentType = contentType,
+                ContentType = SafeContentType(fileName),
                 SizeBytes = bytes.LongLength,
                 Sha256 = sha256,
                 Notes = notes,

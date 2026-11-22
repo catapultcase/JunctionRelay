@@ -28,6 +28,10 @@ namespace JunctionRelayServer.Models
 
         public int ModelId { get; set; }
 
+        // The model's Hugging Face id - the DURABLE link. ModelId is a cached pointer that
+        // goes stale when a catalog row is deleted; JR re-points it by HfId. Stamped, never typed.
+        public string? HfId { get; set; }
+
         // Soft ref to Lab_Machines.Id, NO foreign key — the Lab module must stay
         // removable as a unit, and so must this one. NULL = machine not tracked in Lab.
         public int? MachineId { get; set; }
@@ -80,6 +84,9 @@ namespace JunctionRelayServer.Models
         // ContextTokens; false/null = ContextTokens is split between them), PoolTokens (the shared
         // pool's size, when the engine reports one).
         public string? Engine { get; set; }
+        // Runtime and version as data ("TensorFold", "0.6.1"); the card shows these, Engine rides the tooltip.
+        public string? EngineName { get; set; }
+        public string? EngineVersion { get; set; }
         public bool? SharedKv { get; set; }
         public int? PoolTokens { get; set; }
         // The thinking setting this slot serves under: "on", "off", or an effort level

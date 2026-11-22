@@ -46,7 +46,8 @@ namespace JunctionRelayServer.Services
 
         public async Task<Model_Lab_Briefing> BuildAsync()
         {
-            var machines = (await _machinesDb.GetAllMachinesAsync()).ToList();
+            // Placeholders ("2x Sparks") are not hardware: no part of the briefing.
+            var machines = (await _machinesDb.GetAllMachinesAsync()).Where(m => !m.IsPlaceholder).ToList();
             var components = (await _componentsDb.GetAllComponentsAsync()).ToList();
             var spaces = (await _spacesDb.GetAllSpacesAsync()).ToList();
             var placements = (await _spacesDb.GetPlacementsAsync()).ToList();

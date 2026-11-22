@@ -28,7 +28,7 @@ import {
     Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TableSortLabel, Tooltip, Chip,
     ToggleButton, ToggleButtonGroup,
     Dialog, DialogTitle, DialogContent, DialogActions, TextField, MenuItem, Collapse, Link,
-    ListSubheader,
+    ListSubheader, Checkbox, FormControlLabel,
 } from "@mui/material";
 import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/Edit';
@@ -55,6 +55,7 @@ type Placement = {
     positionU?: number | null; heightU?: number | null; face: string; rotation?: number | null; status: string;
     notes?: string | null; occupantLabel?: string | null; occupantKind?: string | null;
     onPlacementId?: number | null;      // sits on this shelf/drawer/tray - no U of its own
+    beside?: boolean;                   // on a save: share exactly the U of what is already there
 };
 
 type Machine = { id: number; name: string };
@@ -159,7 +160,7 @@ const HomelabSpaces = () => {
 
     useEffect(() => {
         fetchSpaces();
-        fetch('/api/lab/machines').then(r => r.json()).then(setMachines).catch(() => { });
+        fetch('/api/lab/machines?placeholders=false').then(r => r.json()).then(setMachines).catch(() => { });
         fetch('/api/lab/components').then(r => r.json()).then(setComponents).catch(() => { });
     }, [fetchSpaces]);
 
@@ -655,14 +656,25 @@ const HomelabSpaces = () => {
                             }
                             const top = start + h - 1;
                             const overflows = space?.heightU != null && top > space.heightU;
-                            return (
+                            // what already holds exactly this U on this face: it can share them, side by side
+                            const face = placementDialog?.face ?? 'front';
+                            const there = (placements[placementDialog?.spaceId ?? -1] ?? []).filter(x =>
+                                x.id !== placementDialog?.id && x.onPlacementId == null && x.positionU === start && (x.heightU ?? 1) === h
+                                && (x.face === face || x.face === 'both' || face === 'both'));
+                            return (<>
                                 <Typography variant="caption" color={overflows ? 'error' : 'text.secondary'}>
                                     {overflows
                                         ? `Does not fit: U${start}–U${top} runs past the top of a ${space!.heightU}U rack.`
                                         : `Occupies ${h === 1 ? `U${start}` : `U${start}–U${top}`}${
                                             space?.heightU ? ` of ${space.heightU}` : ''}.`}
                                 </Typography>
-                            );
+                                {there.length > 0 && (
+                                    <FormControlLabel sx={{ display: 'flex', mt: 0.5 }}
+                                        control={<Checkbox size="small" checked={!!placementDialog?.beside}
+                                            onChange={e => setPlacementDialog(d => ({ ...d, beside: e.target.checked }))} />}
+                                        label={<Typography variant="body2">Side by side with {there.map(x => x.occupantLabel ?? `placement ${x.id}`).join(', ')}, in the same U</Typography>} />
+                                )}
+                            </>);
                         })()}
                     </Box>
                     <TextField select label="Face" value={placementDialog?.face ?? 'front'}

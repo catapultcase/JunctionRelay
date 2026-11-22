@@ -21,6 +21,7 @@ using System.IO.Compression;
 using Microsoft.AspNetCore.Mvc;
 using JunctionRelayServer.Models;
 using JunctionRelayServer.Services.ElementPlugins;
+using JunctionRelayServer.Services.CollectorPlugins;
 
 namespace JunctionRelayServer.Controllers
 {
@@ -71,16 +72,19 @@ namespace JunctionRelayServer.Controllers
                 if (elementFile == null || elementFile.Length == 0)
                     return BadRequest(new { error = "No file provided" });
 
+                var elementsDir = _registry.ElementsDirectory;
+                // The client's name must be a safe base name that resolves directly inside the plugin folder.
+                if (!Service_PluginUploadGuard.TryResolveUploadPath(elementsDir, elementFile.FileName, out var destPath, out var nameError))
+                    return BadRequest(new { error = nameError });
+
                 if (!elementFile.FileName.ToLowerInvariant().EndsWith(".zip"))
                     return BadRequest(new { error = "File must be a ZIP package" });
 
                 if (elementFile.Length > 20 * 1024 * 1024)
                     return BadRequest(new { error = "File size exceeds 20MB limit" });
 
-                var elementsDir = _registry.ElementsDirectory;
                 Directory.CreateDirectory(elementsDir);
 
-                var destPath = Path.Combine(elementsDir, elementFile.FileName);
                 using (var stream = new FileStream(destPath, FileMode.Create))
                 {
                     await elementFile.CopyToAsync(stream);

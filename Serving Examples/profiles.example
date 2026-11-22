@@ -1,0 +1,22 @@
+# Presets - one line per model setup this box can serve. (JunctionRelay calls these presets; the
+# file keeps its name, and JR translates at the boundary.)
+# name|dir|env|serve|load|load_arg|container|catalog|quant
+#
+# dir       recipe folder; its stop.sh stops every rank
+# env       prefix for the serve command (KV, PARALLEL, SERVED_NAME ...), may be empty
+# serve     ./start.sh inside dir, or an absolute launcher
+# load      loader run on the head and EVERY worker before the serve, may be empty
+# load_arg  extra argument for the loader on the HEAD only
+# container the docker name that proves this line is the one running
+# catalog   the catalog entry's Hugging Face id (the CHECKPOINT) - the durable key the server
+#           matches its entry on. Not the weights repo: a quant fork (nvidia/..., Mia-AiLab/...)
+#           is recorded in the catalog's storage folders, not here.
+# quant     the quant label this line loads. ⛔ The server needs it: a catalog entry is a
+#           CHECKPOINT, so one box can hold several rows of it at different quants, and a
+#           match on the checkpoint alone cannot tell them apart.
+#
+# The served id is usually left to each recipe's default. Once every integration asks for the same alias,
+# put it in env instead: SERVED_NAME=my-box
+example-model|my-recipe|SERVED_NAME=my-box|./start.sh|load-my-model.sh|head|my-engine-container|org/model|EXL3-4bpw
+example-model-2|my-recipe-2||./start.sh|load-my-model-2.sh||my-engine-container-2|org/model-2|Q4_K_M
+example-vllm|my-vllm-recipe|PARALLEL=8|./start.sh|||vllm-server|org/model-3|FP8

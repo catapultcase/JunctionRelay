@@ -35,12 +35,14 @@ namespace JunctionRelayServer.Controllers
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetAllMachines()
+        public async Task<IActionResult> GetAllMachines([FromQuery] bool placeholders = true)
         {
             try
             {
+                // ?placeholders=false: hardware only - the network, rooms, spaces, backups and
+                // inventory views ask this way; a Placeholder ('2x Sparks') is not a box.
                 var machines = await _machinesDb.GetAllMachinesAsync();
-                return Ok(machines);
+                return Ok(placeholders ? machines : machines.Where(m => !m.IsPlaceholder));
             }
             catch (Exception ex)
             {

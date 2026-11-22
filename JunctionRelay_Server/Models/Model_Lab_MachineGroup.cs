@@ -28,6 +28,10 @@ namespace JunctionRelayServer.Models
         public string Field { get; set; } = "role";       // machine field to group on: role | kind | status | os | location
         public string RolesJson { get; set; } = "[]";     // JSON array of matched values for Field (name kept from role-only era)
         public int SortOrder { get; set; }
+        // Where the group applies: 'machines' (the Machines page, the default), 'matrix' (the Benchmarks matrix's
+        // 'Columns by group' view folds the columns of its machines into one), or 'both'. A matrix-only group
+        // ('2 Sparks' catching every pair head) never duplicates a machine on the Machines page.
+        public string AppliesTo { get; set; } = "machines";
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
     }

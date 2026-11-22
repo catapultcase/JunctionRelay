@@ -72,7 +72,7 @@ const LabBackups = () => {
 
     const load = useCallback(async () => {
         try {
-            const [dRes, mRes] = await Promise.all([fetch("/api/lab/backup-design"), fetch("/api/lab/machines")]);
+            const [dRes, mRes] = await Promise.all([fetch("/api/lab/backup-design"), fetch("/api/lab/machines?placeholders=false")]);
             if (!dRes.ok) throw new Error(await dRes.text());
             setEls(await dRes.json());
             if (mRes.ok) setMachines(await mRes.json());

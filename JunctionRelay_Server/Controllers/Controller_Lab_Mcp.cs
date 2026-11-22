@@ -34,15 +34,18 @@ namespace JunctionRelayServer.Controllers
     {
         private readonly IServiceProvider _serviceProvider;
         private readonly Service_Lab_McpKey _keyService;
+        private readonly Service_Lab_IntegrationKey _integrationKey;
         private readonly IAuthModeService _authMode;
 
         public Controller_Lab_Mcp(
             IServiceProvider serviceProvider,
             Service_Lab_McpKey keyService,
+            Service_Lab_IntegrationKey integrationKey,
             IAuthModeService authMode)
         {
             _serviceProvider = serviceProvider;
             _keyService = keyService;
+            _integrationKey = integrationKey;
             _authMode = authMode;
         }
 
@@ -65,6 +68,7 @@ namespace JunctionRelayServer.Controllers
             try
             {
                 var status = await _keyService.GetStatusAsync();
+                var integration = await _integrationKey.GetStatusAsync();
 
                 // Read the live tool registrations rather than a hardcoded list, so the
                 // dashboard cannot claim a tool surface the server does not actually serve.
@@ -90,6 +94,15 @@ namespace JunctionRelayServer.Controllers
                     route = "/mcp",
                     transport = "streamable-http",
                     authRequired = true,
+                    // The integration key: accepted on /api/serving only, never on /mcp.
+                    integrationKey = new
+                    {
+                        enabled = integration.Configured && !integration.Locked,
+                        configured = integration.Configured,
+                        locked = integration.Locked,
+                        protection = integration.Protection,
+                        route = "/api/serving"
+                    },
                     toolCount = tools.Count,
                     tools
                 });
@@ -102,15 +115,17 @@ namespace JunctionRelayServer.Controllers
         }
 
         [HttpPost("key")]
-        public async Task<IActionResult> SetKey([FromBody] SetKeyRequest request)
+        public Task<IActionResult> SetKey([FromBody] SetKeyRequest request) => SetKey(_keyService, request);
+
+        private async Task<IActionResult> SetKey(Service_Lab_McpKey keys, SetKeyRequest request)
         {
             if (string.IsNullOrWhiteSpace(request?.Key))
                 return BadRequest("Key is required.");
 
             try
             {
-                await _keyService.SetKeyAsync(request.Key.Trim(), request.Password);
-                return Ok(await _keyService.GetStatusAsync());
+                await keys.SetKeyAsync(request.Key.Trim(), request.Password);
+                return Ok(await keys.GetStatusAsync());
             }
             catch (ArgumentException ex)
             {
@@ -120,7 +135,7 @@ namespace JunctionRelayServer.Controllers
             catch (Exception ex)
             {
                 Console.WriteLine($"[LAB_MCP] {Request.Method} {Request.Path} failed: {ex.Message}");
-                return StatusCode(500, $"Error storing MCP key: {ex.Message}");
+                return StatusCode(500, $"Error storing the key: {ex.Message}");
             }
         }
 
@@ -128,9 +143,11 @@ namespace JunctionRelayServer.Controllers
         // here and returned once; it is not stored until the caller posts it back to
         // /key, exactly like the cloud's generate-then-save flow.
         [HttpGet("key/suggest")]
-        public IActionResult SuggestKey()
+        public IActionResult SuggestKey() => SuggestKey(() => Service_Lab_McpKey.GenerateKey());
+
+        private IActionResult SuggestKey(Func<string> generate)
         {
-            try { return Ok(new { key = Service_Lab_McpKey.GenerateKey() }); }
+            try { return Ok(new { key = generate() }); }
             catch (Exception ex)
             {
                 Console.WriteLine($"[LAB_MCP] {Request.Method} {Request.Path} failed: {ex.Message}");
@@ -143,54 +160,79 @@ namespace JunctionRelayServer.Controllers
         // exactly the same reason.
         [HttpPost("key/unlock")]
         [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("login")]
-        public async Task<IActionResult> Unlock([FromBody] UnlockRequest request)
+        public Task<IActionResult> Unlock([FromBody] UnlockRequest request) => Unlock(_keyService, request);
+
+        private async Task<IActionResult> Unlock(Service_Lab_McpKey keys, UnlockRequest request)
         {
             if (string.IsNullOrWhiteSpace(request?.Password))
                 return BadRequest("Password is required.");
 
             try
             {
-                var ok = await _keyService.UnlockAsync(request.Password);
+                var ok = await keys.UnlockAsync(request.Password);
                 if (!ok) return BadRequest("Incorrect password, or the key is not password-protected.");
 
-                return Ok(await _keyService.GetStatusAsync());
+                return Ok(await keys.GetStatusAsync());
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[LAB_MCP] {Request.Method} {Request.Path} failed: {ex.Message}");
-                return StatusCode(500, $"Error unlocking MCP key: {ex.Message}");
+                return StatusCode(500, $"Error unlocking the key: {ex.Message}");
             }
         }
 
         [HttpPost("key/lock")]
-        public async Task<IActionResult> Lock()
+        public Task<IActionResult> Lock() => Lock(_keyService);
+
+        private async Task<IActionResult> Lock(Service_Lab_McpKey keys)
         {
             try
             {
-                _keyService.Lock();
-                return Ok(await _keyService.GetStatusAsync());
+                keys.Lock();
+                return Ok(await keys.GetStatusAsync());
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[LAB_MCP] {Request.Method} {Request.Path} failed: {ex.Message}");
-                return StatusCode(500, $"Error locking MCP key: {ex.Message}");
+                return StatusCode(500, $"Error locking the key: {ex.Message}");
             }
         }
 
         [HttpDelete("key")]
-        public async Task<IActionResult> ClearKey()
+        public Task<IActionResult> ClearKey() => ClearKey(_keyService);
+
+        private async Task<IActionResult> ClearKey(Service_Lab_McpKey keys)
         {
             try
             {
-                await _keyService.ClearAsync();
-                return Ok(await _keyService.GetStatusAsync());
+                await keys.ClearAsync();
+                return Ok(await keys.GetStatusAsync());
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[LAB_MCP] {Request.Method} {Request.Path} failed: {ex.Message}");
-                return StatusCode(500, $"Error clearing MCP key: {ex.Message}");
+                return StatusCode(500, $"Error clearing the key: {ex.Message}");
             }
         }
+
+        // ---- The integration key: the same five routes over Service_Lab_IntegrationKey. Generate is
+        // suggest-then-save, rotate is saving a new one, revoke is the DELETE.
+
+        [HttpPost("integration-key")]
+        public Task<IActionResult> SetIntegrationKey([FromBody] SetKeyRequest request) => SetKey(_integrationKey, request);
+
+        [HttpGet("integration-key/suggest")]
+        public IActionResult SuggestIntegrationKey() => SuggestKey(Service_Lab_IntegrationKey.GenerateIntegrationKey);
+
+        [HttpPost("integration-key/unlock")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("login")]
+        public Task<IActionResult> UnlockIntegrationKey([FromBody] UnlockRequest request) => Unlock(_integrationKey, request);
+
+        [HttpPost("integration-key/lock")]
+        public Task<IActionResult> LockIntegrationKey() => Lock(_integrationKey);
+
+        [HttpDelete("integration-key")]
+        public Task<IActionResult> ClearIntegrationKey() => ClearKey(_integrationKey);
 
         // Auth mode `none` is reported, not enforced against.
         //

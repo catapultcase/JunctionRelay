@@ -841,6 +841,9 @@ namespace JunctionRelayServer.Services
                     Notes TEXT,
                     CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FrameColor TEXT,
+                    FrameWidth REAL,
+                    FillColor TEXT,
                     FOREIGN KEY (ComponentId) REFERENCES Lab_Components(Id),
                     FOREIGN KEY (ParentSpaceId) REFERENCES Lab_Spaces(Id)
                 );
@@ -908,6 +911,7 @@ namespace JunctionRelayServer.Services
                     Field TEXT NOT NULL DEFAULT 'role',
                     RolesJson TEXT NOT NULL,
                     SortOrder INTEGER NOT NULL,
+                    AppliesTo TEXT NOT NULL DEFAULT 'machines',
                     CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
@@ -992,6 +996,7 @@ namespace JunctionRelayServer.Services
                 CREATE TABLE IF NOT EXISTS Models_Catalog (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     Name TEXT NOT NULL,
+                    HfId TEXT,
                     Family TEXT,
                     ParamsB REAL,
                     Architecture TEXT,
@@ -1003,7 +1008,7 @@ namespace JunctionRelayServer.Services
                     KvCachePrecision TEXT,
                     SizeGb REAL,
                     TraitsJson TEXT,
-                    StorageLocation TEXT,
+                    RunsOnJson TEXT,
                     Category TEXT,
                     Status TEXT NOT NULL DEFAULT 'active',
                     SupersededById INTEGER,
@@ -1013,12 +1018,15 @@ namespace JunctionRelayServer.Services
                     FOREIGN KEY (SupersededById) REFERENCES Models_Catalog(Id)
                 );
             ");
+            // 0.9.0.291: 'archived' is gone - it marked weights we no longer hold, which are now deleted.
+            _db.Execute("UPDATE Models_Catalog SET Status = 'active' WHERE Status = 'archived'");
 
             // Create Models_Serving table — which box holds which model.
             Service_Database_Schema.CreateOrAmendTable(_db, @"
                 CREATE TABLE IF NOT EXISTS Models_Serving (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ModelId INTEGER NOT NULL,
+                    HfId TEXT,
                     MachineId INTEGER,
                     Alias TEXT,
                     EndpointPort INTEGER,
@@ -1041,6 +1049,8 @@ namespace JunctionRelayServer.Services
                     CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     Engine TEXT,
+                    EngineName TEXT,
+                    EngineVersion TEXT,
                     SharedKv INTEGER,
                     PoolTokens INTEGER,
                     Thinking TEXT,
@@ -1052,18 +1062,154 @@ namespace JunctionRelayServer.Services
                 );
             ");
 
-            // Create Models_Serving_Design table — the serving page's boxes, clients and rules as
-            // data, editable over MCP and from the page. Empty on a new install: the
-            // page invites you to add a box. See Model_Models_ServingDesign.
+            // The serving tables' old names (Clients, a job's Profile) move first, so the amends
+            // below see the new ones. See Service_Models_Serving_Migration.
+            Service_Models_Serving_Migration.RenameOldNames(_db);
+
+            // Create Models_Serving_Targets — the MODEL SERVERS the Serving page can drive. A row
+            // says how to reach a box and which driver speaks to it; what it serves is its
+            // Models_Serving row. Machines, addresses and script paths are data, never code. See
+            // Model_Models_ServingTarget.
             Service_Database_Schema.CreateOrAmendTable(_db, @"
-                CREATE TABLE IF NOT EXISTS Models_Serving_Design (
+                CREATE TABLE IF NOT EXISTS Models_Serving_Targets (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    Kind TEXT NOT NULL DEFAULT 'box',
-                    Name TEXT, Title TEXT, Role TEXT, Body TEXT,
-                    Machines TEXT, SlotOwners TEXT, AsksBox TEXT, DelegatesTo TEXT, FallbackBox TEXT,
-                    Row INTEGER NOT NULL DEFAULT 1, Position INTEGER NOT NULL DEFAULT 0,
-                    Accent TEXT, Hw TEXT,
+                    MachineId INTEGER,
+                    WorkerMachineIdsJson TEXT,
+                    Alias TEXT NOT NULL,
+                    DisplayName TEXT,
+                    Kind TEXT NOT NULL DEFAULT 'static',
+                    ControlJson TEXT,
+                    Enabled INTEGER NOT NULL DEFAULT 1,
+                    ContractVersion TEXT,
+                    ContractPokedAt DATETIME,
                     CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+
+            // Create Models_Serving_Integrations — the apps the true-up push can poke. One binds
+            // to one or more aliases; how to reach it (ssh/webhook/none) is data. See
+            // Model_Models_ServingIntegration.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Serving_Integrations (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    AppType TEXT NOT NULL DEFAULT 'custom',
+                    MachineId INTEGER,
+                    AliasesJson TEXT,
+                    PokeJson TEXT,
+                    Enabled INTEGER NOT NULL DEFAULT 1,
+                    LastPokedAt DATETIME,
+                    LastResult TEXT,
+                    LastSeenAt DATETIME,
+                    AppliedJson TEXT,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+
+            // Create Models_Serving_Jobs — one row per swap request. The runner issues the driver's
+            // command and polls the box, writing Phase as it goes; a server restart reconciles from
+            // here, because the load runs on the box. See Model_Models_ServingJob.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Serving_Jobs (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TargetId INTEGER NOT NULL,
+                    Action TEXT NOT NULL DEFAULT 'serve',
+                    Preset TEXT,
+                    Phase TEXT NOT NULL DEFAULT 'queued',
+                    Step TEXT,
+                    Note TEXT,
+                    LogTail TEXT,
+                    RequestedBy TEXT,
+                    StartedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FinishedAt DATETIME
+                );
+            ");
+
+            // Create Models_Serving_Profiles — which model servers run together and which alias
+            // reaches which; exactly one is active. See Model_Models_ServingProfile.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Serving_Profiles (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    Description TEXT,
+                    IsActive INTEGER NOT NULL DEFAULT 0,
+                    MembersJson TEXT,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+
+            // Create Models_Serving_ProfileJobs — one row per profile activation.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Serving_ProfileJobs (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ProfileId INTEGER NOT NULL,
+                    Phase TEXT NOT NULL DEFAULT 'queued',
+                    Note TEXT,
+                    StepsJson TEXT,
+                    RequestedBy TEXT,
+                    StartedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FinishedAt DATETIME
+                );
+            ");
+
+            // The serving data in its old shape (a single worker, tp-pair, a client's kind) moves
+            // to the new one, and a first 'Default' profile is made.
+            Service_Models_Serving_Migration.MigrateData(_db);
+
+            // 0.9.2.0: the serving page's DESIGN is gone. The page is the control now: targets
+            // (Models_Serving_Targets) say how to reach a box and jobs say what it is loading, so
+            // boxes, clients and rules drawn over the map were a second record of the same truth.
+            // Dropped in the migration, not kept "in case" - see serving-architecture.md §3.
+            _db.Execute("DROP TABLE IF EXISTS Models_Serving_Design;");
+
+            // Create Models_Storage_Locations / Models_Storage_Folders — named paths the weights
+            // live under, and the top-level folders a refresh measured there. The catalog's
+            // Location column reads these. See Model_Models_StorageLocation.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Storage_Locations (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    Path TEXT NOT NULL,
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    Notes TEXT,
+                    LastScannedAt DATETIME,
+                    LastScanError TEXT,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Storage_Folders (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    LocationId INTEGER NOT NULL,
+                    Folder TEXT NOT NULL,
+                    SizeBytes INTEGER NOT NULL DEFAULT 0,
+                    ModelId INTEGER,
+                    Assigned INTEGER NOT NULL DEFAULT 0,
+                    SourceRepo TEXT,
+                    SupersededBy TEXT,
+                    HfId TEXT,
+                    HfError TEXT,
+                    HfResolvedAt DATETIME,
+                    QuantsJson TEXT,
+                    ScannedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (LocationId) REFERENCES Models_Storage_Locations(Id)
+                );
+            ");
+
+            // Create Models_Summary — the MODELS dashboard: one Markdown document of findings
+            // ("the best model we can run on 2 x 1, 2 x 2, 4 Sparks"), written from the page or
+            // over MCP. One row; empty on a new install.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Models_Summary (
+                    Id INTEGER PRIMARY KEY,
+                    Body TEXT NOT NULL DEFAULT '',
+                    UpdatedBy TEXT,
                     UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
             ");
@@ -1091,6 +1237,7 @@ namespace JunctionRelayServer.Services
             Service_Database_Schema.CreateOrAmendTable(_db, @"
                 CREATE TABLE IF NOT EXISTS Lab_Network_Nodes (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PlanId INTEGER NOT NULL DEFAULT 0,
                     MachineId INTEGER, ComponentId INTEGER,
                     Label TEXT, PortsSpec TEXT,
                     Status TEXT NOT NULL DEFAULT 'live',
@@ -1123,19 +1270,54 @@ namespace JunctionRelayServer.Services
                     PortAId INTEGER NOT NULL, PortBId INTEGER NOT NULL,
                     Status TEXT NOT NULL DEFAULT 'live',
                     Notes TEXT,
+                    BendX INTEGER, BendY INTEGER,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+
+            // Plans: other versions of the network page, edited apart from the Deployed one. Every page row
+            // carries its plan in PlanId (nodes, zones, VLANs, margins; ports, links and memberships follow
+            // their node, zone or port); 0 = Deployed, which has no row here. Deploying a plan swaps PlanIds:
+            // the old Deployed rows move to a new archived plan, read-only, and the plan's rows become 0.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Lab_Network_Plans (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    Status TEXT NOT NULL DEFAULT 'draft',
+                    Notes TEXT,
+                    ArchivedAt DATETIME,
                     CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
                     UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
             ");
 
             // How far a network-page frame or zone outline is grown past its devices, per edge (the Edit
-            // layout's edge drags). Key space:<id> or zone:<id>; no row = drawn tight.
-            Service_Database_Schema.CreateOrAmendTable(_db, @"
-                CREATE TABLE IF NOT EXISTS Lab_Network_Margins (
-                    Key TEXT PRIMARY KEY,
+            // layout's edge drags). Key space:<id> or zone:<id>, per plan; no row = drawn tight.
+            // Before plans the key alone was the primary key: rebuilt once with PlanId 0 (an added column
+            // cannot join a primary key).
+            if (_db.ExecuteScalar<int>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'Lab_Network_Margins'") > 0
+                && _db.ExecuteScalar<int>("SELECT COUNT(*) FROM pragma_table_info('Lab_Network_Margins') WHERE name = 'PlanId'") == 0)
+            {
+                _db.Execute(@"ALTER TABLE Lab_Network_Margins RENAME TO Lab_Network_Margins_PrePlans;");
+                _db.Execute(@"CREATE TABLE Lab_Network_Margins (
+                    PlanId INTEGER NOT NULL DEFAULT 0, Key TEXT NOT NULL,
                     GrowLeft INTEGER NOT NULL DEFAULT 0, GrowTop INTEGER NOT NULL DEFAULT 0,
                     GrowRight INTEGER NOT NULL DEFAULT 0, GrowBottom INTEGER NOT NULL DEFAULT 0,
-                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (PlanId, Key));");
+                _db.Execute(@"INSERT INTO Lab_Network_Margins (PlanId, Key, GrowLeft, GrowTop, GrowRight, GrowBottom, UpdatedAt)
+                    SELECT 0, Key, GrowLeft, GrowTop, GrowRight, GrowBottom, UpdatedAt FROM Lab_Network_Margins_PrePlans;");
+                _db.Execute("DROP TABLE Lab_Network_Margins_PrePlans;");
+                Console.WriteLine("[DB_SCHEMA] Lab_Network_Margins rebuilt with PlanId in its key");
+            }
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Lab_Network_Margins (
+                    PlanId INTEGER NOT NULL DEFAULT 0, Key TEXT NOT NULL,
+                    GrowLeft INTEGER NOT NULL DEFAULT 0, GrowTop INTEGER NOT NULL DEFAULT 0,
+                    GrowRight INTEGER NOT NULL DEFAULT 0, GrowBottom INTEGER NOT NULL DEFAULT 0,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (PlanId, Key)
                 );
             ");
             // Zones on the network page: a dmz or untrusted part of the network, drawn around its devices.
@@ -1143,6 +1325,7 @@ namespace JunctionRelayServer.Services
             Service_Database_Schema.CreateOrAmendTable(_db, @"
                 CREATE TABLE IF NOT EXISTS Lab_Network_Zones (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PlanId INTEGER NOT NULL DEFAULT 0,
                     Name TEXT NOT NULL,
                     Kind TEXT NOT NULL DEFAULT 'untrusted',
                     Notes TEXT,
@@ -1156,6 +1339,30 @@ namespace JunctionRelayServer.Services
                     ZoneId INTEGER NOT NULL
                 );
             ");
+            // VLANs on the network page, and which ports carry them (a port: one untagged VLAN and any tagged
+            // ones - Tagged 0/1). Deleting a VLAN or a port deletes its rows here.
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Lab_Network_Vlans (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PlanId INTEGER NOT NULL DEFAULT 0,
+                    Tag INTEGER NOT NULL,
+                    Name TEXT NOT NULL,
+                    Color TEXT NOT NULL DEFAULT '#1e88e5',
+                    Subnet TEXT,
+                    GatewayNodeId INTEGER,
+                    Notes TEXT,
+                    CreatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UpdatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+            ");
+            Service_Database_Schema.CreateOrAmendTable(_db, @"
+                CREATE TABLE IF NOT EXISTS Lab_Network_PortVlans (
+                    PortId INTEGER NOT NULL,
+                    VlanId INTEGER NOT NULL,
+                    Tagged INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (PortId, VlanId)
+                );
+            ");
 
             // Create Models_Benchmarks table (append-only measurement ledger,
             // the Lab_MarketValues discipline: the SERIES is the value).
@@ -1164,6 +1371,7 @@ namespace JunctionRelayServer.Services
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ModelName TEXT NOT NULL,
                     ModelId INTEGER,
+                    HfId TEXT,
                     MachineId INTEGER,
                     Metric TEXT NOT NULL,
                     Value REAL NOT NULL,
@@ -1174,6 +1382,8 @@ namespace JunctionRelayServer.Services
                     Mtp INTEGER,
                     Vision INTEGER,
                     Engine TEXT,
+                    EngineName TEXT,
+                    EngineVersion TEXT,
                     WeightsGb REAL,
                     ConfigJson TEXT,
                     Scenario TEXT,
@@ -1195,6 +1405,7 @@ namespace JunctionRelayServer.Services
                 CREATE TABLE IF NOT EXISTS Models_Reference_Scores (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ModelId INTEGER NOT NULL,
+                    HfId TEXT,
                     Benchmark TEXT NOT NULL,
                     Score REAL NOT NULL,
                     Source TEXT NOT NULL,
@@ -1220,6 +1431,7 @@ namespace JunctionRelayServer.Services
                 CREATE TABLE IF NOT EXISTS Models_Fit_Verdicts (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ModelId INTEGER NOT NULL,
+                    HfId TEXT,
                     MachineId INTEGER NOT NULL,
                     ConfigJson TEXT NOT NULL,
                     Reason TEXT NOT NULL,

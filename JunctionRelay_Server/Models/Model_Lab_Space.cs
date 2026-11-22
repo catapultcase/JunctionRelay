@@ -44,6 +44,10 @@ namespace JunctionRelayServer.Models
         public string Status { get; set; } = "active";        // active | planned | retired
         public int SortOrder { get; set; }
         public string? Notes { get; set; }
+        // How the network page draws this space's frame: #rrggbb / #rrggbbaa, px. Null = the theme default.
+        public string? FrameColor { get; set; }
+        public double? FrameWidth { get; set; }
+        public string? FillColor { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
 

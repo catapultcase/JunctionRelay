@@ -224,27 +224,7 @@ public class Controller_Settings : ControllerBase
 
             // Console.WriteLine($"[VERSION CHECK] Docker Hub returned {dockerData.Results.Count} tags");
 
-            // Filter and sort version tags
-            var versionTags = dockerData.Results
-                .Where(tag => Regex.IsMatch(tag.Name, @"^v?\d+\.\d+\.\d+"))
-                .Select(tag => new
-                {
-                    Name = tag.Name.TrimStart('v'),
-                    LastUpdated = tag.LastUpdated
-                })
-                .OrderByDescending(tag => ParseVersion(tag.Name))
-                .ToList();
-
-            // Console.WriteLine($"[VERSION CHECK] Found {versionTags.Count} valid version tags");
-
-            var latestVersion = versionTags.FirstOrDefault()?.Name;
-
-            if (latestVersion != null)
-            {
-                // Console.WriteLine($"[VERSION CHECK] Latest Docker Hub version: {latestVersion}");
-            }
-
-            return latestVersion;
+            return LatestVersion(dockerData.Results);
         }
         catch (Exception)
         {
@@ -285,23 +265,7 @@ public class Controller_Settings : ControllerBase
 
             // Console.WriteLine($"[VERSION CHECK] GitHub returned {allTags.Count} tags");
 
-            // Find semantic version tags and get the latest
-            var versionTags = allTags
-                .Where(tag => Regex.IsMatch(tag.Name, @"^v?\d+\.\d+\.\d+"))
-                .Select(tag => tag.Name.TrimStart('v'))
-                .OrderByDescending(ParseVersion)
-                .ToList();
-
-            // Console.WriteLine($"[VERSION CHECK] Found {versionTags.Count} valid version tags on GitHub");
-
-            var latestVersion = versionTags.FirstOrDefault();
-
-            if (latestVersion != null)
-            {
-                // Console.WriteLine($"[VERSION CHECK] Latest GitHub version: {latestVersion}");
-            }
-
-            return latestVersion;
+            return allTags.Select(tag => tag.Name.TrimStart('v')).Where(name => ParseVersion(name) != null).MaxBy(ParseVersion);
         }
         catch (Exception)
         {
@@ -310,22 +274,21 @@ public class Controller_Settings : ControllerBase
         }
     }
 
-    private static int ParseVersion(string version)
+    /// <summary>
+    /// The version Docker Hub offers: the version tag on the same image as "latest", which is what a Docker update pulls, so the two never disagree.
+    /// A leftover tag with a higher number on an older image is not an update. Without a "latest" among the tags, the highest version tag.
+    /// </summary>
+    public static string? LatestVersion(IEnumerable<DockerHubTag> tags)
     {
-        try
-        {
-            var parts = version.Split('.').Select(int.Parse).ToArray();
-            if (parts.Length >= 3)
-            {
-                return parts[0] * 10000 + parts[1] * 100 + parts[2];
-            }
-            return 0;
-        }
-        catch
-        {
-            return 0;
-        }
+        var versions = tags.Select(tag => new { Name = tag.Name.TrimStart('v'), tag.Digest }).Where(tag => ParseVersion(tag.Name) != null).ToList();
+        var latest = tags.FirstOrDefault(tag => tag.Name == "latest")?.Digest;
+        var offered = string.IsNullOrEmpty(latest) ? versions : versions.Where(tag => tag.Digest == latest).ToList();
+        return (offered.Count > 0 ? offered : versions).MaxBy(tag => ParseVersion(tag.Name))?.Name;
     }
+
+    /// <summary>A tag of three or four numbers as a version, every number counted; null for any other tag.</summary>
+    private static Version? ParseVersion(string version) =>
+        Regex.IsMatch(version, @"^\d+(\.\d+){2,3}$") && Version.TryParse(version, out var parsed) ? parsed : null;
 
     [HttpGet("flags")]
     public async Task<IActionResult> GetFeatureFlags()
@@ -510,6 +473,10 @@ public class DockerHubTag
 
     [JsonPropertyName("last_updated")]
     public DateTime LastUpdated { get; set; }
+
+    /// <summary>The image the tag points to. Two tags with one digest are one image.</summary>
+    [JsonPropertyName("digest")]
+    public string? Digest { get; set; }
 }
 
 // Data model for GitHub API

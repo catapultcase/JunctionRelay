@@ -16,21 +16,27 @@
  * You should have received a copy of the GNU General Public License
  * along with JunctionRelay. If not, see <https://www.gnu.org/licenses/>.
  */
-import { LANE_GRID, Point, Rect, Side } from "./Lab_Network_Model";
+import { Bend, LANE_GRID, Point, Rect, Side } from "./Lab_Network_Model";
 
 // Orthogonal link routing for the Network page: an A* search on a 10px grid. Cards and their port tabs are
 // walls; a cell a line already runs along is (all but) closed to a line running the same way, so no two
 // lines share a run, and a cell beside one costs a little, so parallel lines keep a lane apart. Crossing a
 // line is allowed but costs about thirty steps, so a line takes a slightly longer lane rather than
-// cut across another. Bends cost more than distance, so lines stay simple.
+// cut across another. Bends cost more than distance, so lines stay simple. Every card is a wall (not only
+// the two a line joins); frame and zone names cost heavily to cross (not walls: a port just above a name
+// must still get out); running alongside a frame's outline costs extra, so a line keeps clear of the edge
+// it is not crossing. A link with a dragged bend skips the search: straight out of each tab to its stub,
+// across to the pinned x (or y), along it, and back - laid first, so the searched lines keep clear of it.
 
 export interface RouteEnd { anchor: Point; side: Side; card: Rect }
-export interface RouteRequest { id: number; a: RouteEnd; b: RouteEnd }
+export interface RouteRequest { id: number; a: RouteEnd; b: RouteEnd; bend?: Bend }
 
 const G = LANE_GRID;
 const CARD_CLEAR = 50;              // walls reach this far past a card's edge: past its tabs, plus a lane
 const STUB = 60;                    // a line first leaves its card this far, straight out
 const STEP = 1, BEND = 8, CROSS = 30, BESIDE = 2, SHARED = 400;
+const LABEL_CLEAR = 10, LABEL = 60; // a step within LABEL_CLEAR of a frame or zone name costs LABEL
+const EDGE_NEAR = 30, NEAR = 6;     // a run within EDGE_NEAR of a frame edge, parallel to it, costs NEAR a step
 const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1];             // 0 right, 1 down, 2 left, 3 up
 const OUT: Record<Side, number> = { right: 0, bottom: 1, left: 2, top: 3 };
 
@@ -75,7 +81,10 @@ function stubOf(end: RouteEnd): Point {
     return { x: anchor.x, y: card.y + card.h + STUB };
 }
 
-export function routeLinks(reqs: RouteRequest[], bounds: Rect): Map<number, Point[]> {
+export interface Obstacles { cards?: Rect[]; labels?: Rect[]; edges?: Rect[] }
+
+// failed: filled with the ids of links no path was found for (drawn as a plain L).
+export function routeLinks(reqs: RouteRequest[], bounds: Rect, obstacles: Obstacles = {}, failed?: Set<number>): Map<number, Point[]> {
     const x0 = Math.floor((bounds.x - 200) / G) * G, y0 = Math.floor((bounds.y - 200) / G) * G;
     const W = Math.ceil((bounds.w + 400) / G) + 1, H = Math.ceil((bounds.h + 400) / G) + 1;
     const wall = new Uint8Array(W * H);
@@ -87,9 +96,21 @@ export function routeLinks(reqs: RouteRequest[], bounds: Rect): Map<number, Poin
     const ends: { req: RouteRequest; stub: Point; end: RouteEnd }[] = [];
     for (const r of reqs)
         for (const end of [r.a, r.b]) { cards.add(end.card); ends.push({ req: r, stub: stubOf(end), end }); }
-    cards.forEach(c => {
-        const a = cell({ x: c.x - CARD_CLEAR, y: c.y - CARD_CLEAR }), b = cell({ x: c.x + c.w + CARD_CLEAR, y: c.y + c.h + CARD_CLEAR });
-        for (let cy = a.cy + 1; cy < b.cy; cy++) for (let cx = a.cx + 1; cx < b.cx; cx++) if (inside(cx, cy)) wall[cy * W + cx] = 1;
+    (obstacles.cards ?? []).forEach(c => cards.add(c));
+    const block = (r: Rect, clear: number, into: Uint8Array) => {
+        const a = cell({ x: r.x - clear, y: r.y - clear }), b = cell({ x: r.x + r.w + clear, y: r.y + r.h + clear });
+        for (let cy = a.cy + 1; cy < b.cy; cy++) for (let cx = a.cx + 1; cx < b.cx; cx++) if (inside(cx, cy)) into[cy * W + cx] = 1;
+    };
+    cards.forEach(c => block(c, CARD_CLEAR, wall));
+    const label = new Uint8Array(W * H);
+    (obstacles.labels ?? []).forEach(l => block(l, LABEL_CLEAR, label));
+    // near a frame edge: nearH for horizontal runs (near a top/bottom edge), nearV for vertical ones
+    const nearH = new Uint8Array(W * H), nearV = new Uint8Array(W * H);
+    const band = Math.round(EDGE_NEAR / G);
+    (obstacles.edges ?? []).forEach(f => {
+        const a = cell({ x: f.x, y: f.y }), b = cell({ x: f.x + f.w, y: f.y + f.h });
+        for (const ey of [a.cy, b.cy]) for (let cy = ey - band; cy <= ey + band; cy++) for (let cx = a.cx; cx <= b.cx; cx++) if (inside(cx, cy)) nearH[cy * W + cx] = 1;
+        for (const ex of [a.cx, b.cx]) for (let cx = ex - band; cx <= ex + band; cx++) for (let cy = a.cy; cy <= b.cy; cy++) if (inside(cx, cy)) nearV[cy * W + cx] = 1;
     });
     // every stub's run out of its card belongs to that link alone
     const markRun = (from: Point, to: Point) => {
@@ -104,10 +125,16 @@ export function routeLinks(reqs: RouteRequest[], bounds: Rect): Map<number, Poin
     ends.forEach(e => markRun(e.end.anchor, e.stub));
 
     const out = new Map<number, Point[]>();
+    for (const r of reqs) {
+        if (!r.bend) continue;
+        const pts = bentRoute(r.a, r.b, r.bend);
+        for (let i = 1; i < pts.length; i++) markRun(pts[i - 1], pts[i]);
+        out.set(r.id, pts);
+    }
     const dist = (r: RouteRequest) => Math.abs(r.a.anchor.x - r.b.anchor.x) + Math.abs(r.a.anchor.y - r.b.anchor.y);
     const N = W * H;
     const cost = new Float64Array(N * 4), prev = new Int32Array(N * 4);
-    for (const r of [...reqs].sort((p, q) => dist(p) - dist(q))) {
+    for (const r of [...reqs].filter(q => !q.bend).sort((p, q) => dist(p) - dist(q))) {
         const ea = ends.find(e => e.req === r && e.end === r.a), eb = ends.find(e => e.req === r && e.end === r.b);
         if (!ea || !eb) continue;
         const s = cell(ea.stub), t = cell(eb.stub);
@@ -148,6 +175,8 @@ export function routeLinks(reqs: RouteRequest[], bounds: Rect): Map<number, Poin
                     const side1 = horiz ? nc - W : nc - 1, side2 = horiz ? nc + W : nc + 1;
                     const lane = horiz ? usedH : usedV;
                     if ((side1 >= 0 && lane[side1]) || (side2 < N && lane[side2])) step += BESIDE;
+                    if ((horiz ? nearH : nearV)[nc]) step += NEAR;
+                    if (label[nc]) step += LABEL;
                 }
                 if (target.has(nc) && nd !== endDir) step += BEND;
                 const ns = nc * 4 + nd, nk = base + step;
@@ -171,10 +200,24 @@ export function routeLinks(reqs: RouteRequest[], bounds: Rect): Map<number, Poin
                     (horiz ? usedH : usedV)[pc] = 1;
                 }
             }
-        } else pts.push(ea.stub, { x: eb.stub.x, y: ea.stub.y }, eb.stub);      // no way through: an L, drawn anyway
+        } else {                                                                // no way through: an L, drawn anyway
+            pts.push(ea.stub, { x: eb.stub.x, y: ea.stub.y }, eb.stub);
+            failed?.add(r.id);
+        }
         out.set(r.id, simplify([r.a.anchor, ...pts, r.b.anchor]));
     }
     return out;
+}
+
+// A pinned line: straight out of each tab to its stub, across to the pinned x (or y), along it, back to the other stub.
+export function bentRoute(a: RouteEnd, b: RouteEnd, bend: Bend): Point[] {
+    const sa = stubOf(a), sb = stubOf(b);
+    if (bend.x == null) {
+        const y = Math.round((bend.y ?? sa.y) / G) * G;
+        return simplify([a.anchor, sa, { x: sa.x, y }, { x: sb.x, y }, sb, b.anchor]);
+    }
+    const x = Math.round(bend.x / G) * G;
+    return simplify([a.anchor, sa, { x, y: sa.y }, { x, y: sb.y }, sb, b.anchor]);
 }
 
 // Drop the points in the middle of straight runs.

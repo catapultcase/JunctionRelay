@@ -46,6 +46,12 @@ namespace JunctionRelayServer.Services
         private readonly IService_Settings _settings;
         private readonly ISecretsService _secrets;
 
+        // Which key this instance holds: its two settings rows and the words that describe them.
+        // The integration key (Service_Lab_IntegrationKey) is the same machinery on its own rows.
+        private readonly string _keySetting;
+        private readonly string _protectionSetting;
+        private readonly string _label;
+
         // Plaintext key, in memory only. Never persisted, never returned to a caller.
         private string? _unlockedKey;
         private readonly object _gate = new();
@@ -53,9 +59,22 @@ namespace JunctionRelayServer.Services
         public Service_Lab_McpKey(
             IService_Settings settings,
             ISecretsService secrets)
+            : this(settings, secrets, SettingKey, SettingProtection, "Lab MCP")
+        {
+        }
+
+        protected Service_Lab_McpKey(
+            IService_Settings settings,
+            ISecretsService secrets,
+            string keySetting,
+            string protectionSetting,
+            string label)
         {
             _settings = settings;
             _secrets = secrets;
+            _keySetting = keySetting;
+            _protectionSetting = protectionSetting;
+            _label = label;
         }
 
         public class McpKeyStatus
@@ -71,11 +90,11 @@ namespace JunctionRelayServer.Services
 
         public async Task<McpKeyStatus> GetStatusAsync()
         {
-            var stored = await _settings.GetSettingAsync(SettingKey);
+            var stored = await _settings.GetSettingAsync(_keySetting);
             if (string.IsNullOrWhiteSpace(stored))
                 return new McpKeyStatus();
 
-            var protection = await _settings.GetSettingAsync(SettingProtection) ?? ProtectionDataProtection;
+            var protection = await _settings.GetSettingAsync(_protectionSetting) ?? ProtectionDataProtection;
 
             bool locked;
             lock (_gate) locked = protection == ProtectionPassword && _unlockedKey == null;
@@ -98,10 +117,10 @@ namespace JunctionRelayServer.Services
                 if (_unlockedKey != null) return _unlockedKey;
             }
 
-            var stored = await _settings.GetSettingAsync(SettingKey);
+            var stored = await _settings.GetSettingAsync(_keySetting);
             if (string.IsNullOrWhiteSpace(stored)) return null;
 
-            var protection = await _settings.GetSettingAsync(SettingProtection) ?? ProtectionDataProtection;
+            var protection = await _settings.GetSettingAsync(_protectionSetting) ?? ProtectionDataProtection;
 
             // Password-protected keys stay locked until someone supplies the password.
             if (protection == ProtectionPassword) return null;
@@ -129,8 +148,8 @@ namespace JunctionRelayServer.Services
         public const int MinKeyLength = 24;
 
         // A key the operator can generate rather than invent. Same shape as the cloud's.
-        public static string GenerateKey() =>
-            "jrmcp_" + Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))
+        public static string GenerateKey(string prefix = "jrmcp_") =>
+            prefix + Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))
                 .Replace('+', '-').Replace('/', '_').TrimEnd('=');
 
         public async Task SetKeyAsync(string key, string? password)
@@ -141,7 +160,7 @@ namespace JunctionRelayServer.Services
             if (key.Length < MinKeyLength)
                 throw new ArgumentException(
                     $"Key must be at least {MinKeyLength} characters. Use the Generate button rather than " +
-                    "inventing one — this key is the only thing protecting the MCP endpoint.", nameof(key));
+                    "inventing one — this key is the only thing protecting the endpoint.", nameof(key));
 
             // Rejects "aaaaaaaa..." and other long-but-trivial strings that clear a length
             // check while carrying almost no entropy.
@@ -155,10 +174,10 @@ namespace JunctionRelayServer.Services
                 ? _secrets.EncryptWithPassword(key, password!)
                 : _secrets.EncryptSecret(key);
 
-            await _settings.SetSettingAsync(SettingKey, encrypted, "Lab MCP endpoint bearer key (encrypted)");
-            await _settings.SetSettingAsync(SettingProtection,
+            await _settings.SetSettingAsync(_keySetting, encrypted, $"{_label} endpoint bearer key (encrypted)");
+            await _settings.SetSettingAsync(_protectionSetting,
                 usePassword ? ProtectionPassword : ProtectionDataProtection,
-                "How the Lab MCP key is protected at rest");
+                $"How the {_label} key is protected at rest");
 
             lock (_gate)
             {
@@ -171,10 +190,10 @@ namespace JunctionRelayServer.Services
 
         public async Task<bool> UnlockAsync(string password)
         {
-            var stored = await _settings.GetSettingAsync(SettingKey);
+            var stored = await _settings.GetSettingAsync(_keySetting);
             if (string.IsNullOrWhiteSpace(stored)) return false;
 
-            var protection = await _settings.GetSettingAsync(SettingProtection) ?? ProtectionDataProtection;
+            var protection = await _settings.GetSettingAsync(_protectionSetting) ?? ProtectionDataProtection;
             if (protection != ProtectionPassword) return false;
 
             try
@@ -197,9 +216,26 @@ namespace JunctionRelayServer.Services
 
         public async Task ClearAsync()
         {
-            await _settings.SetSettingAsync(SettingKey, string.Empty, "Lab MCP endpoint bearer key (encrypted)");
-            await _settings.SetSettingAsync(SettingProtection, string.Empty, "How the Lab MCP key is protected at rest");
+            await _settings.SetSettingAsync(_keySetting, string.Empty, $"{_label} endpoint bearer key (encrypted)");
+            await _settings.SetSettingAsync(_protectionSetting, string.Empty, $"How the {_label} key is protected at rest");
             Lock();
         }
+    }
+
+    // The INTEGRATION KEY: a second key accepted only on /api/serving/* (read a serving contract,
+    // report what was applied) and never on /mcp. An integration on another machine holds this
+    // one, so losing it gives away no tool that loads or swaps a model. Same storage, same
+    // lifecycle, its own settings rows.
+    public class Service_Lab_IntegrationKey : Service_Lab_McpKey
+    {
+        public const string IntegrationSettingKey = "Lab.IntegrationKey";
+        public const string IntegrationSettingProtection = "Lab.IntegrationKeyProtection";
+
+        public Service_Lab_IntegrationKey(IService_Settings settings, ISecretsService secrets)
+            : base(settings, secrets, IntegrationSettingKey, IntegrationSettingProtection, "Integration")
+        {
+        }
+
+        public static string GenerateIntegrationKey() => GenerateKey("jrik_");
     }
 }

@@ -94,7 +94,10 @@ export const getMachineStatusInfo = (status: string): { label: string; color: 's
 
 export const MACHINE_STATUS_OPTIONS = ['active', 'incoming', 'retiring', 'retired'];
 
-export const MACHINE_KINDS = ['Desktop', 'Laptop', 'Server', 'NAS', 'SBC', 'Mini PC', 'Console', 'Appliance', 'Test Bench', 'Other'];
+// Placeholder: not hardware - a name to point at ('2x Sparks') where a model runs on a layout.
+// Network, rooms, spaces, backups and inventory leave it out (GET machines?placeholders=false).
+export const PLACEHOLDER_KIND = 'Placeholder';
+export const MACHINE_KINDS = ['Desktop', 'Laptop', 'Server', 'NAS', 'SBC', 'Mini PC', 'Console', 'Appliance', 'Test Bench', 'Placeholder', 'Other'];
 
 const KIND_EMOJI: Record<string, string> = {
     Desktop: '🖥️',
@@ -106,6 +109,7 @@ const KIND_EMOJI: Record<string, string> = {
     Console: '🎮',
     Appliance: '📠',
     'Test Bench': '🛠️',
+    Placeholder: '🧩',
     Other: '⚙️',
 };
 

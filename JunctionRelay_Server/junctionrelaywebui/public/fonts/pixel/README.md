@@ -70,7 +70,7 @@ If only TTF files are available, you can convert them to WOFF2 using:
 ## License Compliance
 
 All font licenses have been added to:
-`D:\Dev\JunctionRelay_Dev\LICENSES-THIRD-PARTY.txt`
+`LICENSES-THIRD-PARTY.txt` at the repository root
 
 ## Usage in FrameEngine
 

@@ -33,27 +33,46 @@ import { ModelsBenchmark, ModelsReferenceScore } from "./modelsTypes";
 // 50 / 30 for generation. The old 70 / 60 was set when the
 // fleet's daily driver read 70+; the bar for a daily model is 50 tok/s and
 // ~30 is where a smarter model is still usable.
-export const RAG_GREEN = 50;
-export const RAG_AMBER = 30;
-// Prefill has its own scale - it is how long a big prompt takes to READ before
-// the first token: 2,000 / 1,000. 2,000 tok/s reads the 71K-token repo
-// review in ~35 s; 1,000-2,000 is about a minute; below 1,000 a review turn
-// is minutes (1,500-1,850 is amber, not green).
-export const PREFILL_GREEN = 2000;
-export const PREFILL_AMBER = 1000;
+// The live values are settings (GET/PUT /api/models/bands, MCP models_set_bands); these are the
+// defaults until they load. BANDS is module state so the colour helpers read it anywhere;
+// useBands() re-renders the page that calls it once the stored values arrive.
+export interface Bands { genGreen: number; genAmber: number; prefillGreen: number; prefillAmber: number }
+export const DEFAULT_BANDS: Bands = { genGreen: 50, genAmber: 30, prefillGreen: 2000, prefillAmber: 1000 };
+let BANDS: Bands = DEFAULT_BANDS;
+export const useBands = (): [Bands, (b: Bands) => Promise<string | null>] => {
+    const [b, setB] = React.useState<Bands>(BANDS);
+    React.useEffect(() => {
+        fetch("/api/models/bands").then(r => r.ok ? r.json() : null)
+            .then((j: Bands | null) => { if (j) { BANDS = j; setB(j); } }).catch(() => { /* defaults stand */ });
+    }, []);
+    const save = async (n: Bands): Promise<string | null> => {
+        const r = await fetch("/api/models/bands", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(n) });
+        if (!r.ok) return await r.text();
+        BANDS = n; setB(n);
+        return null;
+    };
+    return [b, save];
+};
 // ⛔ THEME TOKENS, NEVER HEX. These are read in dark mode too, and a literal
 // colour is fixed to one background - the matrix cells were unreadable black on
 // black. A token resolves against whichever theme is showing.
 // Same tokens as evalColor, so the two tabs band alike.
-export const speedColor = (v: number): string =>
-    v >= RAG_GREEN ? "success.main" : v >= RAG_AMBER ? "warning.main" : "error.main";
-export const prefillColor = (v: number): string =>
-    v >= PREFILL_GREEN ? "success.main" : v >= PREFILL_AMBER ? "warning.main" : "error.main";
+// Banded on the value AS SHOWN: the pages print whole numbers, so 59.6 reads "60" and must colour as
+// 60 - a "60" in amber under a 60 green floor looked wrong because it was.
+export const speedColor = (v: number): string => {
+    const r = Math.round(v);
+    return r >= BANDS.genGreen ? "success.main" : r >= BANDS.genAmber ? "warning.main" : "error.main";
+};
+export const prefillColor = (v: number): string => {
+    const r = Math.round(v);
+    return r >= BANDS.prefillGreen ? "success.main" : r >= BANDS.prefillAmber ? "warning.main" : "error.main";
+};
 
 // The contract's scenarios are PROMPT DEPTHS: `4k`,
 // `16k`, `32k`, `64k`, `128k`, `256k` - one cold request each, prompt_tok_s the
 // prefill of the whole prompt, gen_tok_s the next 128 tokens at that depth -
-// and `<depth>_x<N>` for N simultaneous streams. That is the shape published
+// and `<depth>_x<N>` for N simultaneous streams (v5: tg1024 at the deepest rung
+// the window fits, so the streams overlap; each is per-stream, total is all N). That is the shape published
 // numbers take (llama-bench -d, the vLLM/MLX recipes), so a cell here reads
 // against a cell out there. Depths are never averaged together.
 // The matrix shows three rungs; the rest ride the reports and tooltips.
@@ -88,12 +107,17 @@ export const utcDate = (iso: string): Date =>
 // (Pro is a HARDER set - on the shared metric the ranking inverted). The
 // reader picks the benchmark, every row shows that one, and a model that
 // does not publish it stays BLANK.
-export const REF_METRICS = ["swe_bench_verified", "swe_bench_pro", "aider_polyglot"];
+// Artificial Analysis's Intelligence Index is the DEFAULT score: one broad, independently
+// run index per model, where the coding evals are vendor-reported and patchy.
+export const REF_DEFAULT = "aa_intelligence_index";
+export const REF_METRICS = [REF_DEFAULT, "swe_bench_verified", "swe_bench_pro", "aider_polyglot"];
 export const REF_LABELS: Record<string, string> = {
+    aa_intelligence_index: "Artificial Analysis Intelligence Index",
     swe_bench_verified: "SWE-bench Verified", swe_bench_pro: "SWE-bench Pro",
     aider_polyglot: "Aider polyglot",
 };
 export const REF_SHORT: Record<string, string> = {
+    aa_intelligence_index: "AA Index",
     swe_bench_verified: "SWE-bench V", swe_bench_pro: "SWE-bench Pro",
     aider_polyglot: "Aider polyglot",
 };
@@ -161,9 +185,9 @@ export function usePersistedTableState<T>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// INTELLIGENCE — the reasoning suite's side of the ledger.
+// SCORED SUITES — e.g. LLMAgentTest (shown as Agent Behaviour).
 //
-// LLMReasoningTest posts one row per TIER as `eval_<tier>`, value = pass rate %.
+// LLMAgentTest posts one row per TIER as `eval_<tier>`, value = pass rate %.
 // It shares the benchmark table with speed rows and is separable by metric, which
 // is why the Speed matrix never sees these: it matches gen_tok_s and friends
 // explicitly rather than taking whatever arrives.
@@ -187,7 +211,7 @@ export const EVAL_PREFIX = "eval_";
 // `looping` column of whatever suite posted it.
 export const SPEED_METRICS = new Set([
     "gen_tok_s", "prompt_tok_s", "gen_tok_s_aggregate",
-    "gpu_watts_avg", "vram_gb", "cold_load_s", "disk_read_mbs",
+    "gpu_watts_avg", "vram_gb", "cold_load_s", "disk_read_mbs", "engram_read_mbs",
     // The Windows paging tell. Without this line it fell through to
     // the scored-suite path and rendered as "LLMSpeedTest · shared_gb 9.6%".
     "vram_shared_gb",
@@ -204,13 +228,72 @@ export const SPEED_METRICS = new Set([
 
 export const isSpeedMetric = (metric: string): boolean => SPEED_METRICS.has(metric);
 
-/** A suite's display name. Known suites get the name people call them; the rest
- *  are shown as they named themselves, which is better than "Other". */
-const SUITE_LABELS: Record<string, string> = {
-    LLMReasoningTest: "Intelligence",
-    LLMSpeedTest: "Speed",
+/** ⛔ A SUITE DESCRIBES ITSELF - JR KEEPS NO TABLE OF SUITES. People bring their own
+ *  benches to their own instance, so a name, blurb or column heading that lives in
+ *  JR's code is one their suite can never set. Everything a reader sees about a
+ *  suite comes from its rows' configJson, resolved from the NEWEST row so a suite
+ *  can rename or re-describe itself without rewriting history:
+ *    suite             the stable key rows group on (never shown when suite_name is set)
+ *    suite_name        the tab and heading                       default: suite
+ *    suite_description one or two sentences under the heading    default: none
+ *    suite_columns     ordered; "key" or {key, label, description, unit}; order is
+ *                      display order, label the heading (default: the key title-cased),
+ *                      description the heading's tooltip, unit the column's own unit
+ *                      (default: the suite's). Only "%" columns are banded and counted
+ *                      in Overall: seconds and counts are shown plain.
+ */
+export type SuiteColumn = { key: string; label: string; description: string | null; unit: string | null };
+export type SuiteMeta = { name: string; description: string | null; columns: SuiteColumn[] };
+
+export const titleCase = (key: string): string =>
+    key.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+
+const parseColumns = (raw: unknown): SuiteColumn[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: SuiteColumn[] = [];
+    for (const c of raw) {
+        if (typeof c === "string" && c.trim()) out.push({ key: c, label: titleCase(c), description: null, unit: null });
+        else if (c && typeof c === "object" && typeof (c as any).key === "string") {
+            const o = c as { key: string; label?: unknown; description?: unknown; unit?: unknown };
+            out.push({
+                key: o.key,
+                label: typeof o.label === "string" && o.label.trim() ? o.label.trim() : titleCase(o.key),
+                description: typeof o.description === "string" && o.description.trim() ? o.description.trim() : null,
+                unit: typeof o.unit === "string" && o.unit.trim() ? o.unit.trim() : null,
+            });
+        }
+    }
+    return out;
 };
-export const suiteLabel = (suite: string): string => SUITE_LABELS[suite] ?? suite;
+
+export const suiteMetaFrom = (
+    suite: string, rows: { configJson: string | null; capturedAt: string }[],
+): SuiteMeta => {
+    let newest: { configJson: string | null; capturedAt: string } | null = null;
+    for (const r of rows) if (!newest || r.capturedAt > newest.capturedAt) newest = r;
+    try {
+        const c = JSON.parse(newest?.configJson ?? "{}");
+        return {
+            name: typeof c.suite_name === "string" && c.suite_name.trim() ? c.suite_name.trim() : suite,
+            description: typeof c.suite_description === "string" && c.suite_description.trim()
+                ? c.suite_description.trim() : null,
+            columns: parseColumns(c.suite_columns),
+        };
+    } catch { return { name: suite, description: null, columns: [] }; }
+};
+
+/** A column's heading and tooltip: the suite's own words, else the key title-cased. */
+export const columnOf = (meta: SuiteMeta, key: string): SuiteColumn =>
+    meta.columns.find(c => c.key === key) ?? { key, label: titleCase(key), description: null, unit: null };
+
+/** Declared order first, then anything undeclared alphabetically. */
+export const sortColumns = (keys: string[], meta: SuiteMeta): string[] => {
+    const order = meta.columns.map(c => c.key);
+    return [...keys].sort((a, b) => {
+        const ia = order.indexOf(a), ib = order.indexOf(b);
+        return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib) || a.localeCompare(b);
+    });
+};
 
 /** The suite a row belongs to, from configJson; falls back to the metric family
  *  so a bench that never names itself still gets a tab rather than vanishing. */
@@ -334,21 +417,6 @@ export const failuresOf = (configJson: string | null): CaseFailure[] => {
 export const isEvalMetric = (metric: string): boolean => metric.startsWith(EVAL_PREFIX);
 export const tierOf = (metric: string): string => metric.slice(EVAL_PREFIX.length);
 
-// Order the tiers deliberately: the two that catch a model being unusable rather
-// than merely wrong come first. `looping` is the fault that silences the assistant -
-// finish_reason stop with empty content and thousands of characters of thinking -
-// and `tool_calling` is what an agent needs before anything else matters.
-export const TIER_ORDER = ["tool_calling", "looping", "code_exec", "house_rules", "long_context"];
-
-export const tierLabel = (tier: string): string =>
-    tier.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
-
-export const sortTiers = (tiers: string[]): string[] =>
-    [...tiers].sort((a, b) => {
-        const ia = TIER_ORDER.indexOf(a), ib = TIER_ORDER.indexOf(b);
-        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
-    });
-
 // A pass RATE, so the bands are not the speed bands. 100 is the only score that
 // means "nothing failed"; a tier at 80% still fails one case in five.
 export const evalColor = (pct: number): string =>
@@ -379,7 +447,7 @@ export const overallRate = (rows: { value: number; cases: number | null }[]): nu
 export const declaredColumnsOf = (configJson: string | null): string[] => {
     try {
         const c = JSON.parse(configJson ?? "{}");
-        return Array.isArray(c.suite_columns) ? c.suite_columns.filter((x: unknown) => typeof x === "string") : [];
+        return parseColumns(c.suite_columns).map(col => col.key);
     } catch { return []; }
 };
 

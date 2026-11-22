@@ -17,7 +17,6 @@
  * along with JunctionRelay. If not, see <https://www.gnu.org/licenses/>.
  */
 
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using JunctionRelayServer.Services;
@@ -230,7 +229,6 @@ namespace JunctionRelayServer.Controllers
         // LAYOUT CRUD OPERATIONS
         // ============================================================================
 
-        [AllowAnonymous]
         [HttpGet]
         public async Task<ActionResult<IEnumerable<FrameLayoutDto>>> GetFrameLayouts(
             [FromQuery] bool includeCloudCounts = false)
@@ -265,7 +263,6 @@ namespace JunctionRelayServer.Controllers
             }
         }
 
-        [AllowAnonymous]
         [HttpGet("{id}")]
         public async Task<ActionResult<FrameLayoutDto>> GetFrameLayout(int id)
         {

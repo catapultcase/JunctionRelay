@@ -50,6 +50,8 @@ export interface MachineGroup {
     name: string;
     field: string;         // one of GROUP_FIELDS keys
     values: string[];
+    // Where it applies: the Machines page, the Benchmarks matrix's 'Columns by group' view, or both.
+    appliesTo: "machines" | "matrix" | "both";
 }
 
 export const machineFieldValue = (m: LabMachine, field: string): string => {
@@ -75,12 +77,14 @@ const LabMachineGroupDialog: React.FC<LabMachineGroupDialogProps> = ({ open, onC
     const [name, setName] = useState('');
     const [field, setField] = useState('kind');
     const [values, setValues] = useState<string[]>([]);
+    const [appliesTo, setAppliesTo] = useState<MachineGroup["appliesTo"]>("machines");
 
     useEffect(() => {
         if (open) {
             setName(group?.name ?? '');
             setField(group?.field ?? 'kind');
             setValues(group?.values ?? []);
+            setAppliesTo(group?.appliesTo ?? "machines");
         }
     }, [open, group]);
 
@@ -108,6 +112,7 @@ const LabMachineGroupDialog: React.FC<LabMachineGroupDialogProps> = ({ open, onC
             name: name.trim() || values.join(' / '),
             field,
             values,
+            appliesTo,
         });
         onClose();
     };
@@ -166,6 +171,17 @@ const LabMachineGroupDialog: React.FC<LabMachineGroupDialogProps> = ({ open, onC
                                 />
                             </MenuItem>
                         ))}
+                    </TextField>
+                    <TextField
+                        label="Applies to"
+                        size="small" select
+                        value={appliesTo}
+                        onChange={(e) => setAppliesTo(e.target.value as MachineGroup["appliesTo"])}
+                        helperText="Matrix: the Benchmarks matrix's 'Columns by group' view folds these machines into one column"
+                    >
+                        <MenuItem value="machines">Machines page</MenuItem>
+                        <MenuItem value="matrix">Benchmarks matrix</MenuItem>
+                        <MenuItem value="both">Both</MenuItem>
                     </TextField>
                 </Box>
             </DialogContent>

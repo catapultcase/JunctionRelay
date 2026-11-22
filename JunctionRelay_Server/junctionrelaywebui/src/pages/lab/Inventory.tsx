@@ -572,7 +572,8 @@ const TypeSection = ({ type, title, specCols, items, actions, onAdd, bulkExpand,
             case 'releaseYear':
                 return componentReleased(c) ?? '—';
             case 'acquired':
-                return c.acquiredAt ? new Date(c.acquiredAt).toLocaleDateString() : '—';
+                // A calendar date stored as midnight: read its day as local, or it shows the day before west of UTC.
+                return c.acquiredAt ? new Date(`${c.acquiredAt.slice(0, 10)}T00:00:00`).toLocaleDateString() : '—';
             case 'vendor':
                 return <Typography variant="body2" sx={{ whiteSpace: 'nowrap' }}>{c.vendor || '—'}</Typography>;
             case 'files':
@@ -794,7 +795,7 @@ const HomelabInventory = () => {
 
     const inRecentWindow = useCallback((c: LabComponentFull) => {
         if (!c.acquiredAt) return false;
-        const t = new Date(c.acquiredAt).getTime();
+        const t = new Date(`${c.acquiredAt.slice(0, 10)}T00:00:00`).getTime();
         if (Number.isNaN(t)) return false;
         if (recentRange.from != null && t < recentRange.from) return false;
         if (recentRange.to != null && t > recentRange.to) return false;
@@ -883,7 +884,7 @@ const HomelabInventory = () => {
             setRefreshing(true);
             const [componentsRes, machinesRes] = await Promise.all([
                 fetch("/api/lab/components"),
-                fetch("/api/lab/machines"),
+                fetch("/api/lab/machines?placeholders=false"),
             ]);
             if (!componentsRes.ok) throw new Error("Failed to fetch components");
             setComponents(await componentsRes.json());

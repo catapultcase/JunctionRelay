@@ -20,22 +20,84 @@
 using JunctionRelayServer.Models;
 using JunctionRelayServer.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 
 namespace JunctionRelayServer.Controllers
 {
-    // Homelab module (LAB) - the network page's nodes, ports, links and zones, editable from the page itself.
+    // Homelab module (LAB) - the network page's nodes, ports, links, zones and VLANs, editable from the page itself.
     // Every rule lives in Service_Database_Manager_Lab_Network, shared with the MCP tools.
+    // ?plan=<id> on any call picks the version of the page (0 or none = Deployed); see Model_Lab_NetworkPlan.
     [ApiController]
     [Route("api/lab/network")]
-    public class Controller_Lab_Network : ControllerBase
+    public class Controller_Lab_Network : ControllerBase, IActionFilter
     {
         private readonly Service_Database_Manager_Lab_Network _db;
         public Controller_Lab_Network(Service_Database_Manager_Lab_Network db) { _db = db; }
 
+        [NonAction]
+        public void OnActionExecuting(ActionExecutingContext context) =>
+            _db.Plan = int.TryParse(Request.Query["plan"], out var plan) ? plan : 0;
+        [NonAction]
+        public void OnActionExecuted(ActionExecutedContext context) { }
+
+        // A refused write (an archived plan is read-only) is the caller's mistake, not the server's.
         private ObjectResult Fail(string what, Exception ex)
         {
+            if (ex is InvalidOperationException) return BadRequest(ex.Message);
             Console.WriteLine($"[LAB_NETWORK] {what} failed: {ex.Message}");
             return StatusCode(500, $"Error {what}: {ex.Message}");
+        }
+
+        // ── plans ──
+        public class PlanBody { public string? Name { get; set; } public int? FromPlan { get; set; } }
+
+        [HttpGet("plans")]
+        public async Task<IActionResult> GetPlans()
+        {
+            try { return Ok(await _db.GetPlansAsync()); }
+            catch (Exception ex) { return Fail("reading the plans", ex); }
+        }
+
+        // A new plan, copied from fromPlan (Deployed when absent).
+        [HttpPost("plans")]
+        public async Task<IActionResult> CreatePlan([FromBody] PlanBody body)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(body.Name)) return BadRequest("A plan needs a name.");
+                var from = body.FromPlan ?? 0;
+                if (from != 0 && await _db.GetPlanAsync(from) == null) return BadRequest($"No plan #{from} to copy.");
+                return Ok(new { id = await _db.CreatePlanAsync(body.Name, from) });
+            }
+            catch (Exception ex) { return Fail("creating a plan", ex); }
+        }
+
+        [HttpPut("plans/{id}")]
+        public async Task<IActionResult> RenamePlan(int id, [FromBody] PlanBody body)
+        {
+            try
+            {
+                if (await _db.GetPlanAsync(id) == null) return NotFound($"No plan #{id}.");
+                if (string.IsNullOrWhiteSpace(body.Name)) return BadRequest("A plan needs a name.");
+                await _db.RenamePlanAsync(id, body.Name);
+                return Ok();
+            }
+            catch (Exception ex) { return Fail("renaming a plan", ex); }
+        }
+
+        [HttpDelete("plans/{id}")]
+        public async Task<IActionResult> DeletePlan(int id)
+        {
+            try { return await _db.DeletePlanAsync(id) ? Ok() : NotFound($"No plan #{id}."); }
+            catch (Exception ex) { return Fail("deleting a plan", ex); }
+        }
+
+        // The plan becomes Deployed; the old Deployed page is kept as an archived plan.
+        [HttpPost("plans/{id}/deploy")]
+        public async Task<IActionResult> DeployPlan(int id)
+        {
+            try { return Ok(new { archivedAs = await _db.DeployPlanAsync(id) }); }
+            catch (Exception ex) { return Fail("deploying a plan", ex); }
         }
 
         [HttpGet]
@@ -221,6 +283,67 @@ namespace JunctionRelayServer.Controllers
         {
             try { return await _db.DeleteZoneAsync(id) ? Ok() : NotFound($"No zone with id {id}."); }
             catch (Exception ex) { return Fail("deleting a zone", ex); }
+        }
+
+        // ── VLANs ──
+        [HttpPost("vlans")]
+        public async Task<IActionResult> CreateVlan([FromBody] Model_Lab_NetworkVlan v)
+        {
+            try
+            {
+                if (await _db.InvalidVlanAsync(v) is string why) return BadRequest(why);
+                var id = await _db.CreateVlanAsync(v);
+                return Ok(await _db.GetVlanAsync(id));
+            }
+            catch (Exception ex) { return Fail("creating a VLAN", ex); }
+        }
+
+        [HttpPut("vlans/{id}")]
+        public async Task<IActionResult> UpdateVlan(int id, [FromBody] Model_Lab_NetworkVlan v)
+        {
+            try
+            {
+                if (await _db.GetVlanAsync(id) == null) return NotFound($"No VLAN with id {id}.");
+                v.Id = id;
+                if (await _db.InvalidVlanAsync(v) is string why) return BadRequest(why);
+                await _db.UpdateVlanAsync(v);
+                return Ok(await _db.GetVlanAsync(id));
+            }
+            catch (Exception ex) { return Fail("updating a VLAN", ex); }
+        }
+
+        [HttpDelete("vlans/{id}")]
+        public async Task<IActionResult> DeleteVlan(int id)
+        {
+            try { return await _db.DeleteVlanAsync(id) ? Ok() : NotFound($"No VLAN with id {id}."); }
+            catch (Exception ex) { return Fail("deleting a VLAN", ex); }
+        }
+
+        // A port's VLANs, replaced as a whole: { untaggedVlanId: 3, taggedVlanIds: [1, 2] }.
+        [HttpPut("ports/{id}/vlans")]
+        public async Task<IActionResult> SetPortVlans(int id, [FromBody] Model_Lab_NetworkPortVlans m)
+        {
+            try
+            {
+                if (await _db.GetPortAsync(id) == null) return NotFound($"No port with id {id}.");
+                if (await _db.InvalidPortVlansAsync(m) is string why) return BadRequest(why);
+                await _db.SetPortVlansAsync(id, m);
+                return Ok(await _db.GetPortAsync(id));
+            }
+            catch (Exception ex) { return Fail("setting a port's VLANs", ex); }
+        }
+
+        // Lay a VLAN from one device to end devices along the links: { fromNodeId, toNodeIds, tagged, apply }.
+        // apply=false is the preview (the ports it would set); a missing path comes back as 400 naming the gap.
+        [HttpPost("vlans/{id}/path")]
+        public async Task<IActionResult> VlanPath(int id, [FromBody] Model_Lab_NetworkVlanPath req)
+        {
+            try
+            {
+                var r = await _db.VlanPathAsync(id, req);
+                return r.Error != null ? BadRequest(r.Error) : Ok(r);
+            }
+            catch (Exception ex) { return Fail("laying a VLAN path", ex); }
         }
 
         // One device in or out of a zone: { "zoneId": 3 } or { "zoneId": null }.

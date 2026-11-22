@@ -21,10 +21,10 @@ import { Box, IconButton, Paper, Typography, useTheme } from "@mui/material";
 import EditIcon from "@mui/icons-material/Edit";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
-    anchorOf, computeGeometry, GRID, Geometry, Graph, isSide, Layout, lineColour, NO_GROW, mediaTxt, MODULE_ORANGE,
-    NetLink, NetNode, NetPort, Point, QSFP_PURPLE, Rect, SFP_BLUE, Side, snap, speedTxt, TAB_H, TAB_W, ZONE_BAND, ZONE_RED, zoneKindTxt,
+    anchorOf, computeGeometry, GRID, Geometry, Graph, Grow, isSide, LANE_GRID, Layout, lineColour, NO_GROW, mediaTxt, MODULE_ORANGE,
+    NetLink, NetNode, NetPort, Point, QSFP_PURPLE, Rect, routeObstacles, routeRequests, SFP_BLUE, Side, snap, speedTxt, TAB_H, TAB_W, VlanHighlight, ZONE_BAND, ZONE_RED, zoneKindTxt,
 } from "./Lab_Network_Model";
-import { pathD, routeLinks } from "./Lab_Network_Router";
+import { bentRoute, pathD, routeLinks } from "./Lab_Network_Router";
 import type { useCanvasViewport } from "../hooks/useCanvasViewport";
 
 // The Network page's canvas: frames, zones, links, device cards and port tabs on a pan/zoom stage. With
@@ -32,6 +32,8 @@ import type { useCanvasViewport } from "../hooks/useCanvasViewport";
 // close (a guide shows it), so a link between facing tabs can run dead straight - a frame drags by its handle (and takes everything in it
 // along), a port tab drags to any edge of its card, and any edge of a frame or zone outline drags to grow
 // or shrink it (never inside its devices). Placement is the user's call: nothing is refused.
+// With VLANs picked, the links carrying them are drawn in their colours (a trunk with several in stripes),
+// the devices on them get a ring in each colour, and everything else dims.
 
 const TAB_TXT = { display: "block", color: "inherit", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "clip", px: "1px" } as const;
 const HANDLE_H = 30;
@@ -43,7 +45,10 @@ type Drag =
     // that would put the two tabs in line
     | { kind: "nodes"; ids: number[]; start: Point; from: Map<number, Point>; tray: boolean; pinned: Map<string, Rect>; aligns: Align[] }
     | { kind: "port"; id: number; nodeId: number; start: Point; moved: boolean; at: Point }
-    | { kind: "edge"; growKey: string; side: Side; base: Rect };
+    | { kind: "edge"; growKey: string; side: Side; start: Point; from: Grow }
+    // a line's vertical run dragged sideways (axis x), or its horizontal run up or down (axis y), to move
+    // where it turns (Layout.bend); from and at are along that axis
+    | { kind: "bend"; linkId: number; axis: "x" | "y"; start: Point; from: number; at: number };
 const EDGE = 14;     // the grab strip along a frame or zone edge, canvas pixels
 const ALIGN_PULL = 12; // screen pixels: how close a linked tab must come to line up before the card snaps to it
 type Align = { axis: "x" | "y"; delta: number; own: Point; other: Point };
@@ -62,9 +67,18 @@ interface Props {
     onLink: (id: number) => void;
     onEditNode: (n: NetNode) => void;
     onLayout: (next: Layout) => void;
+    // A frame's look, stored on its Lab Space (FrameColor / FrameWidth / FillColor); absent = the theme default.
+    frameStyles?: Map<number, FrameStyle>;
+    onEditFrame?: (spaceId: number) => void;
+    vlanHighlight?: VlanHighlight | null;
+    onNode?: (id: number) => void;     // a click on a card (laying a VLAN path picks devices this way)
 }
+export interface FrameStyle { frameColor: string | null; frameWidth: number | null; fillColor: string | null }
+// The default outline: thick enough to read at the page's normal zoom (was 2 / 1.5).
+const FRAME_W = 3.5, SUB_FRAME_W = 2.5;
+const VLAN_W = 12, VLAN_GLOW_W = 26, VLAN_STRIPE = 14, DIM = 0.25;
 
-const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected, armed, pendingPort, onPort, onLink, onEditNode, onLayout }: Props) => {
+const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected, armed, pendingPort, onPort, onLink, onEditNode, onLayout, frameStyles, onEditFrame, vlanHighlight, onNode }: Props) => {
     const theme = useTheme();
     const linked = useMemo(() => {
         const s = new Set<number>();
@@ -86,20 +100,40 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
         const t = p && g.tabs.get(p.id), card = p && g.cards.get(p.nodeId);
         return p && t && card ? { anchor: anchorOf(t, sideOf(p)), side: sideOf(p), card } : null;
     };
-    // routes follow the committed layout; during a drag the moved links are drawn straight until the drop
-    const routes = useMemo(() => {
-        const reqs = graph.links.flatMap(l => {
-            const a = endOf(portById.get(l.portAId), geo), b = endOf(portById.get(l.portBId), geo);
-            return a && b ? [{ id: l.id, a, b }] : [];
-        });
-        return dragLayout ? null : routeLinks(reqs, geo.bounds);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [graph.links, geo, dragLayout, portById]);
+    // routes follow the committed layout; during a drag the moved links are drawn straight until the drop.
+    // The same requests and obstacles the server's engine uses (Lab_Network_Engine), so MCP sees these lines.
+    const routes = useMemo(() => dragLayout ? null : routeLinks(routeRequests(graph, shown, geo), geo.bounds, routeObstacles(geo)),
+        [graph, shown, geo, dragLayout]);
     const linkPath = (l: NetLink) => {
+        const a = endOf(portById.get(l.portAId), geo), b = endOf(portById.get(l.portBId), geo);
+        if (drag?.kind === "bend" && drag.linkId === l.id && a && b) return pathD(bentRoute(a, b, drag.axis === "x" ? { x: drag.at } : { y: drag.at }));
         const r = routes?.get(l.id);
         if (r) return pathD(r);
-        const a = endOf(portById.get(l.portAId), geo), b = endOf(portById.get(l.portBId), geo);
         return a && b ? `M${a.anchor.x},${a.anchor.y} L${b.anchor.x},${b.anchor.y}` : null;
+    };
+    // Edit layout: each run between a line's two stubs drags across it - a vertical run sideways, a horizontal
+    // one up or down; a double-click routes it automatically again.
+    const bendHandles = (l: NetLink) => {
+        const pts = editing && drag?.kind !== "bend" ? routes?.get(l.id) : undefined;
+        if (!pts) return null;
+        return pts.slice(1, -2).map((p, i) => {
+            const q = pts[i + 2];
+            const axis = p.x === q.x && p.y !== q.y ? "x" : p.y === q.y && p.x !== q.x ? "y" : null;
+            if (!axis) return null;
+            const from = axis === "x" ? p.x : p.y;
+            return (
+                <line key={`b${i}`} x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke="transparent" strokeWidth={14}
+                    style={{ pointerEvents: "stroke", cursor: axis === "x" ? "ew-resize" : "ns-resize" }}
+                    onPointerDown={e => begin(e, { kind: "bend", linkId: l.id, axis, start: viewport.toCanvas(e.clientX, e.clientY), from, at: from })}
+                    onDoubleClick={() => {
+                        if (!layout.bend.has(l.id)) return;
+                        const bend = new Map(layout.bend); bend.delete(l.id);
+                        onLayout({ ...layout, bend });
+                    }}>
+                    <title>Drag to move where this line turns; double-click to route it automatically</title>
+                </line>
+            );
+        });
     };
 
     // ---- dragging ----
@@ -136,11 +170,13 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
     };
     // Keep pinned outlines where they were: each one's grown edges become the gap between its
     // outline and the box around its devices after the move (never negative - a device dragged
-    // past an edge pushes it out). Two passes, because a room's box includes its racks' grown edges.
+    // past an edge pushes it out). One pass per level of nesting, because a room's box includes its desks'
+    // grown edges, and a desk's its racks'.
     const pinOutlines = (next: Layout, pinned: Map<string, Rect>): Layout => {
         if (pinned.size === 0) return next;
         let cur = next;
-        for (let pass = 0; pass < 2; pass++) {
+        const levels = Math.max(0, ...geo.frames.map(f => f.depth)) + 2;
+        for (let pass = 0; pass < levels; pass++) {
             const g = computeGeometry(graph, cur, visible);
             const grow = new Map(cur.grow);
             for (const item of [...g.frames, ...g.zones]) {
@@ -181,16 +217,23 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
             const moved = (pt: Point, d: Point) => ({ x: pt.x + d.x, y: pt.y + d.y });
             const d = { x: ax ? ax.delta : snap(raw.x), y: ay ? ay.delta : snap(raw.y) };
             setGuides([ax, ay].flatMap(a => a ? [{ a: moved(a.own, d), b: a.other }] : []));
-            setDragLayout(pinOutlines({ at: next, edge: layout.edge, grow: layout.grow }, drag.pinned));
+            setDragLayout(pinOutlines({ ...layout, at: next }, drag.pinned));
         } else if (drag.kind === "edge") {
-            const b = drag.base, g = { ...(layout.grow.get(drag.growKey) ?? NO_GROW) };
-            if (drag.side === "left") g.left = Math.max(0, b.x - snap(at.x));
-            if (drag.side === "right") g.right = Math.max(0, snap(at.x) - (b.x + b.w));
-            if (drag.side === "top") g.top = Math.max(0, b.y - snap(at.y));
-            if (drag.side === "bottom") g.bottom = Math.max(0, snap(at.y) - (b.y + b.h));
+            // the edge follows the pointer from where it was grabbed, in whole grid steps from its old place
+            // (snapping the pointer's own position to the grid made the first few pixels do nothing, and a
+            // frame sized by its devices could never land on the same width as its neighbour)
+            const dx = snap(at.x - drag.start.x), dy = snap(at.y - drag.start.y), g = { ...drag.from };
+            if (drag.side === "left") g.left = Math.max(0, drag.from.left - dx);
+            if (drag.side === "right") g.right = Math.max(0, drag.from.right + dx);
+            if (drag.side === "top") g.top = Math.max(0, drag.from.top - dy);
+            if (drag.side === "bottom") g.bottom = Math.max(0, drag.from.bottom + dy);
             const grow = new Map(layout.grow);
             grow.set(drag.growKey, g);
-            setDragLayout({ at: layout.at, edge: layout.edge, grow });
+            setDragLayout({ ...layout, grow });
+        } else if (drag.kind === "bend") {
+            const moved = drag.axis === "x" ? at.x - drag.start.x : at.y - drag.start.y;
+            const next = Math.round((drag.from + moved) / LANE_GRID) * LANE_GRID;
+            if (next !== drag.at) setDrag({ ...drag, at: next });
         } else {
             const moved = drag.moved || Math.hypot(at.x - drag.start.x, at.y - drag.start.y) > 6;
             setDrag({ ...drag, moved, at });
@@ -220,7 +263,7 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
             mine.filter(p => edge.get(p.id)?.side === oldSide)
                 .sort((a, b) => (edge.get(a.id)?.position ?? 0) - (edge.get(b.id)?.position ?? 0))
                 .forEach((p, i) => edge.set(p.id, { side: oldSide, position: i + 1 }));
-        return { at: layout.at, edge, grow: layout.grow };
+        return { ...layout, edge };
     };
     const onUp = () => {
         if (!drag) return;
@@ -231,6 +274,10 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
             if (!d.moved) { onPort(d.id); return; }
             const next = portDrop(d);
             if (next) onLayout(next);
+            return;
+        }
+        if (d.kind === "bend") {
+            if (d.at !== d.from) onLayout({ ...layout, bend: new Map(layout.bend).set(d.linkId, d.axis === "x" ? { x: d.at } : { y: d.at }) });
             return;
         }
         const next = dragLayout;
@@ -260,6 +307,8 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
         const label = hasModule ? `${mediaTxt(p.media)}→RJ45` : sfp ? mediaTxt(p.media) : speedTxt(p.speedGb);
         const sub = hasModule || sfp ? speedTxt(p.speedGb) : "RJ45";
         const ghost = drag?.kind === "port" && drag.id === p.id && drag.moved ? drag.at : null;
+        const vlanColours = vlanHighlight?.ports.get(p.id);
+        const dim = vlanHighlight?.dim && !vlanColours;
         return (
             <Box key={`p${p.id}`} component="button" type="button"
                 onPointerDown={e => (editing ? startPort(e, p) : undefined)}
@@ -269,8 +318,8 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
                     position: "absolute", left: ghost ? ghost.x - TAB_W / 2 : t.x, top: ghost ? ghost.y - TAB_H / 2 : t.y, width: TAB_W, height: TAB_H,
                     zIndex: ghost ? 6 : 3, p: 0, cursor: editing ? "grab" : "pointer", touchAction: "none",
                     border: `1.5px ${free ? "dashed" : "solid"} ${theme.palette.text.primary}`, borderRadius: "4px",
-                    bgcolor: bg, color: fg, opacity: free ? 0.6 : 1, font: "inherit", lineHeight: 1.05,
-                    outline: isSel ? "3px solid #d84315" : armed === p.id || pendingPort === p.id ? "3px solid #ed6c02" : "none", outlineOffset: "1px",
+                    bgcolor: bg, color: fg, opacity: dim ? DIM : free ? 0.6 : 1, font: "inherit", lineHeight: 1.05,
+                    outline: isSel ? "3px solid #d84315" : armed === p.id || pendingPort === p.id ? "3px solid #ed6c02" : vlanColours ? `3px solid ${vlanColours[0]}` : "none", outlineOffset: "1px",
                 }}>
                 <Typography component="span" sx={{ ...TAB_TXT, fontSize: hasModule ? 9 : 10.5, fontWeight: 600, lineHeight: hasModule ? 1 : 1.05 }}>{hasModule ? mediaTxt(p.media) : label}</Typography>
                 {hasModule && <Typography component="span" sx={{ ...TAB_TXT, fontSize: 9, fontWeight: 700, lineHeight: 1 }}>→RJ45</Typography>}
@@ -285,14 +334,19 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
         const all = graph.ports.filter(p => p.nodeId === n.id);
         const freeCount = all.filter(p => !linked.has(p.id)).length;
         const planned = n.status === "planned";
+        const vlanColours = vlanHighlight?.nodes.get(n.id);
         return (
-            <Paper key={`n${n.id}`} elevation={moving?.has(n.id) ? 8 : 2} onPointerDown={e => startNodes(e, [n.id])} sx={{
+            <Paper key={`n${n.id}`} elevation={moving?.has(n.id) ? 8 : 2} onPointerDown={e => startNodes(e, [n.id])}
+                onClick={() => { if (!editing && onNode) onNode(n.id); }} sx={{
                 position: "absolute", left: r.x, top: r.y, width: r.w, height: r.h, zIndex: moving?.has(n.id) ? 5 : 2, p: "8px 10px",
                 border: `1.5px ${planned ? "dashed" : "solid"} ${theme.palette.text.primary}`, borderRadius: "6px",
-                cursor: editing ? "grab" : "default", touchAction: "none", userSelect: "none",
+                cursor: editing ? "grab" : onNode ? "pointer" : "default", touchAction: "none", userSelect: "none",
+                opacity: vlanHighlight?.dim && !vlanColours ? DIM + 0.15 : 1,
+                // a ring per VLAN, outermost last
+                ...(vlanColours ? { boxShadow: vlanColours.map((c, i) => `0 0 0 ${(i + 1) * 4}px ${c}`).join(", ") } : {}),
                 display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", gap: 0.25,
             }}>
-                <IconButton size="small" title="Edit this device and its ports" onPointerDown={e => e.stopPropagation()} onClick={() => onEditNode(n)}
+                <IconButton size="small" title="Edit this device and its ports" onPointerDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onEditNode(n); }}
                     sx={{ position: "absolute", top: 2, right: 2, p: 0.25 }}>
                     <EditIcon sx={{ fontSize: 14 }} />
                 </IconButton>
@@ -315,11 +369,11 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
     };
 
     // the four grab strips on a frame or zone outline, in edit mode
-    const edgeHandles = (key: string, r: Rect, growKey: string, base: Rect) => !editing ? null : (["left", "right", "top", "bottom"] as const).map(side => {
+    const edgeHandles = (key: string, r: Rect, growKey: string) => !editing ? null : (["left", "right", "top", "bottom"] as const).map(side => {
         const horiz = side === "top" || side === "bottom";
         return (
             <Box key={`${key}-${side}`} title="Drag to resize"
-                onPointerDown={e => begin(e, { kind: "edge", growKey, side, base })}
+                onPointerDown={e => begin(e, { kind: "edge", growKey, side, start: viewport.toCanvas(e.clientX, e.clientY), from: layout.grow.get(growKey) ?? NO_GROW })}
                 sx={{ position: "absolute", zIndex: 4, touchAction: "none", cursor: horiz ? "ns-resize" : "ew-resize",
                     left: side === "right" ? r.x + r.w - EDGE / 2 : r.x - (horiz ? 0 : EDGE / 2),
                     top: side === "bottom" ? r.y + r.h - EDGE / 2 : r.y - (horiz ? EDGE / 2 : 0),
@@ -350,11 +404,18 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
                         backgroundImage: `linear-gradient(${theme.palette.divider} ${1 / view.scale}px, transparent ${1 / view.scale}px), linear-gradient(90deg, ${theme.palette.divider} ${1 / view.scale}px, transparent ${1 / view.scale}px)`,
                         backgroundSize: `${GRID}px ${GRID}px` }} />
                 )}
-                {geo.frames.map(f => (
+                {geo.frames.map(f => { const st = frameStyles?.get(f.spaceId); return (
                     <Box key={f.key} sx={{
                         position: "absolute", left: f.x, top: f.y, width: f.w, height: f.h, zIndex: 0, pointerEvents: "none",
-                        border: `${f.sub ? 1.5 : 2}px ${f.sub ? "dashed" : "solid"} ${theme.palette.text.secondary}`, borderRadius: "6px", opacity: 0.85,
+                        border: `${st?.frameWidth ?? (f.sub ? SUB_FRAME_W : FRAME_W)}px ${f.sub ? "dashed" : "solid"} ${st?.frameColor ?? theme.palette.text.secondary}`,
+                        bgcolor: st?.fillColor ?? "transparent", borderRadius: "6px", opacity: st?.frameColor || st?.fillColor ? 1 : 0.85,
                     }}>
+                        {onEditFrame && !editing && (
+                            <IconButton size="small" title={`Customise ${f.name}'s frame`} onClick={() => onEditFrame(f.spaceId)}
+                                sx={{ position: "absolute", right: 4, top: 4, p: 0.5, pointerEvents: "auto", opacity: 0.6, "&:hover": { opacity: 1 } }}>
+                                <EditIcon sx={{ fontSize: f.sub ? 15 : 18 }} />
+                            </IconButton>
+                        )}
                         <Typography sx={{ position: "absolute", left: 0, right: 0, bottom: f.sub ? 6 : 10, textAlign: "center",
                             fontSize: f.sub ? 13 : 15, fontWeight: f.sub ? 600 : 700, letterSpacing: f.sub ? 0 : "0.06em",
                             textTransform: f.sub ? "none" : "uppercase" }}>{f.name}</Typography>
@@ -367,9 +428,9 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
                             </Box>
                         )}
                     </Box>
-                ))}
-                {geo.frames.flatMap(f => edgeHandles(f.key, f, f.growKey, f.base) ?? [])}
-                {geo.zones.flatMap(z => edgeHandles(z.key, z, z.growKey, z.base) ?? [])}
+                ); })}
+                {geo.frames.flatMap(f => edgeHandles(f.key, f, f.growKey) ?? [])}
+                {geo.zones.flatMap(z => edgeHandles(z.key, z, z.growKey) ?? [])}
                 {geo.tray && (
                     <Box sx={{ position: "absolute", left: geo.tray.x, top: geo.tray.y, width: geo.tray.w, height: geo.tray.h, pointerEvents: "none",
                         border: `2px dashed ${theme.palette.warning.main}`, borderRadius: "6px" }}>
@@ -383,6 +444,10 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
                         <pattern id="zoneHatch" patternUnits="userSpaceOnUse" width={8} height={8} patternTransform="rotate(45)">
                             <rect width={4} height={8} fill={ZONE_RED} />
                         </pattern>
+                        {/* ⚠️ userSpaceOnUse: a straight link's bounding box is zero high, so a default filter region would clip the glow away */}
+                        <filter id="vlanGlow" filterUnits="userSpaceOnUse" x={-20000} y={-20000} width={60000} height={60000}>
+                            <feGaussianBlur stdDeviation={5} />
+                        </filter>
                     </defs>
                     {geo.zones.map(z => (
                         <g key={z.key}>
@@ -396,12 +461,26 @@ const LabNetworkCanvas = ({ graph, layout, editing, showFree, viewport, selected
                         const d = linkPath(l);
                         if (!d) return null;
                         const on = selected?.link === l.id || selected?.port === l.portAId || selected?.port === l.portBId;
+                        const vc = vlanHighlight?.links.get(l.id);
                         return (
-                            <g key={l.id}>
+                            <g key={l.id} opacity={vlanHighlight?.dim && !vc && !on ? DIM : 1}>
+                                {vc?.map((c, i) => {
+                                    // a glowing halo surrounding the cable, which keeps its own line: one VLAN solid, a trunk with several each colour in turn
+                                    const dash = vc.length > 1 ? `${VLAN_STRIPE} ${VLAN_STRIPE * (vc.length - 1)}` : undefined;
+                                    return (
+                                        <g key={c + i}>
+                                            <path d={d} fill="none" stroke={c} strokeWidth={VLAN_GLOW_W} strokeLinejoin="round" strokeOpacity={0.6}
+                                                strokeDasharray={dash} strokeDashoffset={-i * VLAN_STRIPE} filter="url(#vlanGlow)" />
+                                            <path d={d} fill="none" stroke={c} strokeWidth={VLAN_W} strokeLinejoin="round" strokeOpacity={0.85}
+                                                strokeDasharray={dash} strokeDashoffset={-i * VLAN_STRIPE} />
+                                        </g>
+                                    );
+                                })}
                                 <path d={d} fill="none" stroke={on ? "#d84315" : lineColour(l.speedGb)} strokeWidth={2.5}
                                     strokeLinejoin="round" strokeDasharray={l.status === "planned" ? "8 6" : routes ? undefined : "3 4"} />
                                 <path d={d} fill="none" stroke="transparent" strokeWidth={12} style={{ pointerEvents: "stroke", cursor: "pointer" }}
                                     onClick={() => onLink(l.id)} />
+                                {bendHandles(l)}
                             </g>
                         );
                     })}

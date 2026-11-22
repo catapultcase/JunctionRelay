@@ -21,6 +21,7 @@ using Microsoft.AspNetCore.Mvc;
 using JunctionRelayServer.Services;
 using JunctionRelayServer.Services.PayloadPlugins;
 using JunctionRelayServer.Services.ElementPlugins;
+using JunctionRelayServer.Services.CollectorPlugins;
 
 namespace JunctionRelayServer.Controllers
 {
@@ -64,16 +65,19 @@ namespace JunctionRelayServer.Controllers
                 if (protocolFile == null || protocolFile.Length == 0)
                     return BadRequest(new { error = "No file provided" });
 
+                var protocolsDir = _pluginManager.UserDirectory;
+                // The client's name must be a safe base name that resolves directly inside the plugin folder.
+                if (!Service_PluginUploadGuard.TryResolveUploadPath(protocolsDir, protocolFile.FileName, out var destPath, out var nameError))
+                    return BadRequest(new { error = nameError });
+
                 if (!protocolFile.FileName.ToLowerInvariant().EndsWith(".zip"))
                     return BadRequest(new { error = "File must be a ZIP package" });
 
                 if (protocolFile.Length > 20 * 1024 * 1024)
                     return BadRequest(new { error = "File size exceeds 20MB limit" });
 
-                var protocolsDir = _pluginManager.UserDirectory;
                 Directory.CreateDirectory(protocolsDir);
 
-                var destPath = Path.Combine(protocolsDir, protocolFile.FileName);
                 using (var stream = new FileStream(destPath, FileMode.Create))
                 {
                     await protocolFile.CopyToAsync(stream);

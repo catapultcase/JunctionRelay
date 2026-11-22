@@ -47,18 +47,18 @@ namespace JunctionRelayServer.Services
             return await _db.QuerySingleOrDefaultAsync<Model_Models_ServingAssignment>(sql, new { Id = id });
         }
 
-        public async Task<int> CreateAsync(Model_Models_ServingAssignment assignment)
+        public async Task<int> CreateAsync(Model_Models_ServingAssignment assignment, IDbTransaction? transaction = null)
         {
             const string sql = @"
                 INSERT INTO Models_Serving (
-                    ModelId, MachineId, Alias, EndpointPort, Mode, IsDefault, Status,
+                    ModelId, HfId, MachineId, Alias, EndpointPort, Mode, IsDefault, Status,
                     Quant, ContextTokens, Slots, KvPrecision, Mtp, Vision, WeightsGb,
-                    Engine, SharedKv, PoolTokens, Thinking, OnCard, CardLabel, CardOrder, SharesWith,
+                    Engine, EngineName, EngineVersion, SharedKv, PoolTokens, Thinking, OnCard, CardLabel, CardOrder, SharesWith,
                     Notes, CreatedAt, UpdatedAt
                 ) VALUES (
-                    @ModelId, @MachineId, @Alias, @EndpointPort, @Mode, @IsDefault, @Status,
+                    @ModelId, @HfId, @MachineId, @Alias, @EndpointPort, @Mode, @IsDefault, @Status,
                     @Quant, @ContextTokens, @Slots, @KvPrecision, @Mtp, @Vision, @WeightsGb,
-                    @Engine, @SharedKv, @PoolTokens, @Thinking, @OnCard, @CardLabel, @CardOrder, @SharesWith,
+                    @Engine, @EngineName, @EngineVersion, @SharedKv, @PoolTokens, @Thinking, @OnCard, @CardLabel, @CardOrder, @SharesWith,
                     @Notes, @CreatedAt, @UpdatedAt
                 );
                 SELECT last_insert_rowid();";
@@ -68,26 +68,57 @@ namespace JunctionRelayServer.Services
             if (string.IsNullOrWhiteSpace(assignment.Mode)) assignment.Mode = "on-demand";
             if (string.IsNullOrWhiteSpace(assignment.Status)) assignment.Status = "active";
 
-            return await _db.ExecuteScalarAsync<int>(sql, assignment);
+            return await _db.ExecuteScalarAsync<int>(sql, assignment, transaction);
         }
 
-        public async Task<bool> UpdateAsync(Model_Models_ServingAssignment assignment)
+        public async Task<bool> UpdateAsync(Model_Models_ServingAssignment assignment, IDbTransaction? transaction = null)
         {
             const string sql = @"
                 UPDATE Models_Serving SET
-                    ModelId = @ModelId, MachineId = @MachineId, Alias = @Alias,
+                    ModelId = @ModelId, HfId = @HfId, MachineId = @MachineId, Alias = @Alias,
                     EndpointPort = @EndpointPort, Mode = @Mode, IsDefault = @IsDefault,
                     Status = @Status, Quant = @Quant, ContextTokens = @ContextTokens,
                     Slots = @Slots, KvPrecision = @KvPrecision, Mtp = @Mtp,
                     Vision = @Vision, WeightsGb = @WeightsGb,
-                    Engine = @Engine, SharedKv = @SharedKv, PoolTokens = @PoolTokens, Thinking = @Thinking,
+                    Engine = @Engine, EngineName = @EngineName, EngineVersion = @EngineVersion, SharedKv = @SharedKv, PoolTokens = @PoolTokens, Thinking = @Thinking,
                     OnCard = @OnCard, CardLabel = @CardLabel, CardOrder = @CardOrder, SharesWith = @SharesWith,
                     Notes = @Notes, UpdatedAt = @UpdatedAt
                 WHERE Id = @Id";
 
             assignment.UpdatedAt = DateTime.UtcNow;
-            return await _db.ExecuteAsync(sql, assignment) > 0;
+            return await _db.ExecuteAsync(sql, assignment, transaction) > 0;
         }
+
+        // Activating one row and retiring the others is one durable state change.
+        public async Task ActivateForMachineAsync(Model_Models_ServingAssignment assignment)
+        {
+            if (_db.State != ConnectionState.Open) _db.Open();
+            using var transaction = _db.BeginTransaction();
+            try
+            {
+                assignment.Status = "active";
+                if (assignment.Id == 0) assignment.Id = await CreateAsync(assignment, transaction);
+                else if (!await UpdateAsync(assignment, transaction))
+                    throw new InvalidOperationException("the serving assignment disappeared during activation");
+                await _db.ExecuteAsync(@"UPDATE Models_Serving
+                    SET Status = 'retired', Alias = NULL, UpdatedAt = @UpdatedAt
+                    WHERE MachineId = @MachineId AND Id <> @Id AND Status = 'active'",
+                    assignment, transaction);
+                transaction.Commit();
+            }
+            catch
+            {
+                transaction.Rollback();
+                throw;
+            }
+        }
+
+        // A server was stopped: the row carrying its alias is history now. Retired, never deleted.
+        public async Task<int> RetireForAliasAsync(int? machineId, string alias) =>
+            await _db.ExecuteAsync(@"UPDATE Models_Serving
+                SET Status = 'retired', Alias = NULL, UpdatedAt = @UpdatedAt
+                WHERE MachineId IS @MachineId AND Status = 'active' AND Alias = @Alias COLLATE NOCASE",
+                new { MachineId = machineId, Alias = alias, UpdatedAt = DateTime.UtcNow });
 
         // A preset (SharesWith) is another row's process asked for differently, so it must point at a
         // row on the same machine that is not itself a preset. Null = fine; otherwise the reason.

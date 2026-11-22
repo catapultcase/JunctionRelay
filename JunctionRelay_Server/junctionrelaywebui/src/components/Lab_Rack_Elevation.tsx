@@ -37,6 +37,9 @@
 // takes no U of its own, and is drawn inside the carrier's block, side by side with whatever else
 // is on it (two Sparks on one 1U shelf), standing on the shelf at its own height (heightU, default 1).
 //
+// SIDE BY SIDE IN ONE U: placements with exactly the same bottom U and height share those U, each
+// drawn at an equal share of the width, in the order they were placed. Neither is inside the other.
+//
 // 🔑 ONE SCALE FOR BOTH AXES, so a rack keeps its real size at any angle. A rack unit is 1.75
 // inches by definition, so U converts to inches and everything is drawn in inches: a 3U 10-inch
 // rack is 5.25 x 10 upright and 10 x 5.25 on its end - the same object, turned.
@@ -200,19 +203,26 @@ const LabRackElevation = ({
                         const len = Math.round(span * uPx) - 3;
                         const installed = p.status === 'installed';
                         const onIt = carried(p.id);
+                        // side by side: those with exactly this U and height share the width
+                        const beside = positioned.filter(q => q.positionU === p.positionU && (q.heightU ?? 1) === span)
+                            .sort((a, b) => a.id - b.id);
+                        const share = beside.length, nth = beside.findIndex(q => q.id === p.id);
+                        const from = `calc(2px + ${nth} * (100% - 4px) / ${share})`;
+                        const size = `calc((100% - 4px) / ${share} - ${share > 1 ? 2 : 0}px)`;
 
                         return (
                             <Tooltip key={p.id} title={`${p.occupantLabel ?? 'placement'} — U${p.positionU}${
                                 span > 1 ? `–U${p.positionU! + span - 1}` : ''} — ${p.status}${
                                 p.rotation ? ` — mounted ${p.rotation}°` : ''}${
+                                share > 1 ? ` — side by side with ${beside.filter(q => q.id !== p.id).map(q => q.occupantLabel ?? 'placement').join(', ')}` : ''}${
                                 onIt.length ? ` — holds ${onIt.map(c => c.occupantLabel ?? 'placement').join(', ')}` : ''}`}>
                                 <Box
                                     onClick={() => onSelect?.(p.id)}
                                     sx={{
                                         position: 'absolute',
                                         ...(horizontal
-                                            ? { left: off + 1, top: 2, width: len, bottom: 2 }
-                                            : { top: off + 1, left: 2, height: len, right: 2 }),
+                                            ? { left: off + 1, top: from, width: len, height: size }
+                                            : { top: off + 1, left: from, height: len, width: size }),
                                         display: 'flex', alignItems: 'center', justifyContent: 'center',
                                         px: 0.5, borderRadius: 0.5,
                                         cursor: onSelect ? 'pointer' : 'default',

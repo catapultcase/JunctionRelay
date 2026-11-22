@@ -22,6 +22,7 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Security.Cryptography;
 using JunctionRelayServer.Models;
+using JunctionRelayServer.Services.CollectorPlugins;
 
 namespace JunctionRelayServer.Services
 {
@@ -37,6 +38,8 @@ namespace JunctionRelayServer.Services
 
         // Keep firmware directory for caching
         private readonly string _firmwareDirectory;
+
+        private static readonly string[] FirmwareExtensions = { ".bin" };
 
         // Cache directory for releases
         private readonly string _releaseCacheDirectory;
@@ -510,6 +513,13 @@ namespace JunctionRelayServer.Services
                 return Result<object>.Error(400, "No firmware file uploaded.");
             }
 
+            // The client's name must be a safe base name that resolves directly inside the firmware folder.
+            if (!Service_PluginUploadGuard.TryResolveUploadPath(_firmwareDirectory, firmwareFile.FileName, FirmwareExtensions,
+                    out var filePath, out var nameError))
+            {
+                return Result<object>.Error(400, $"Invalid firmware file name: {nameError}");
+            }
+
             var device = await _deviceDbManager.GetDeviceByIdAsync(deviceId);
             if (device == null)
             {
@@ -518,7 +528,6 @@ namespace JunctionRelayServer.Services
 
             try
             {
-                string filePath = Path.Combine(_firmwareDirectory, firmwareFile.FileName);
                 using var stream = new FileStream(filePath, FileMode.Create);
                 await firmwareFile.CopyToAsync(stream);
                 return Result<object>.Success(new { message = "Custom firmware uploaded successfully." });

@@ -80,7 +80,20 @@ namespace JunctionRelayServer.Models
         // actually held; reference scores and fit verdicts sync at all - without
         // them a remote agent sees a model's speed but not what it scores or
         // where it refuses to load, which is half the discussion.
-        public const int CurrentSchemaVersion = 7;
+        // v8 (2026-10-09): a serving assignment carries its serving facts - the
+        // engine (build and name), the thinking setting, and whether every
+        // stream gets the whole window out of a shared KV pool (with its size).
+        // Without them a cloud agent reads the serving map and knows the slot's
+        // quant and window but not what software serves it - the pair read as
+        // engineless. Benchmarks already carried Engine; this brings the map
+        // level with it and with the local models_query rendering.
+        // v9 (2026-10-09): the serving map says how its rows relate and why - a
+        // row's card label and order and the row whose process it shares (a
+        // preset), the serving page's design (boxes, who asks whom, the rules)
+        // and the Models dashboard's findings. Without them a cloud agent read
+        // GLM's High, Full and Brief as three servers, the pair as one machine,
+        // and could not tell the coding agent from the chat agent.
+        public const int CurrentSchemaVersion = 9;
 
         public int SchemaVersion { get; set; } = CurrentSchemaVersion;
         public DateTime GeneratedAt { get; set; }
@@ -134,6 +147,7 @@ namespace JunctionRelayServer.Models
         public List<SyncModelsBenchmark> Benchmarks { get; set; } = new();
         public List<SyncModelsReferenceScore> ReferenceScores { get; set; } = new();
         public List<SyncModelsFitVerdict> FitVerdicts { get; set; } = new();
+        public SyncModelsSummary? Summary { get; set; }
     }
 
     public class SyncLabMachine
@@ -320,13 +334,30 @@ namespace JunctionRelayServer.Models
         public int? Slots { get; set; }
         public string? KvPrecision { get; set; }
         public bool? Mtp { get; set; }
+        // v8: the serving facts the local server renders and the cloud mirror
+        // lacked. Nullable so older rows and older clouds degrade quietly.
+        public string? Thinking { get; set; }
         public bool? Vision { get; set; }
         public double? WeightsGb { get; set; }
+        public string? Engine { get; set; }
+        public bool? SharedKv { get; set; }
+        public int? PoolTokens { get; set; }
+        // v9: a preset (SharesWith) is the same process asked for differently -
+        // no extra load. The label is how clients name it ('High', 'Brief').
+        public string? CardLabel { get; set; }
+        public int? CardOrder { get; set; }
+        public int? SharesWith { get; set; }
         public DateTime? CreatedAt { get; set; }
         public DateTime? UpdatedAt { get; set; }
     }
 
-    // excluded: Notes (house rule: notes never leave the box)
+    // v9: the Models dashboard's findings - Markdown the user writes about what serves now.
+    public class SyncModelsSummary
+    {
+        public string Body { get; set; } = string.Empty;
+        public DateTime? UpdatedAt { get; set; }
+    }
+
     public class SyncModelsBenchmark
     {
         public int Id { get; set; }

@@ -23,6 +23,9 @@
 export interface ModelsCatalogEntry {
     id: number;
     name: string;
+    // The identity: the model's Hugging Face id. Benchmarks, serving rows, scores and
+    // verdicts re-link by it when an entry is deleted and re-created.
+    hfId: string | null;
     family: string | null;
     paramsB: number | null;
     // Dense | MoE | Hybrid, and a MoE's active params per token (35B-A3B -> 3):
@@ -40,7 +43,9 @@ export interface ModelsCatalogEntry {
     kvCachePrecision: string | null;
     sizeGb: number | null;
     traitsJson: string | null;
-    storageLocation: string | null;
+    // JSON array of the Lab machine ids this model runs on - entered, never
+    // derived from the benchmark ledger.
+    runsOnJson: string | null;
     category: string | null;
     status: string;
     supersededById: number | null;
@@ -71,6 +76,8 @@ export interface ModelsServingAssignment {
     // streams gets the whole contextTokens window out of one shared pool (vLLM, TensorFold);
     // false/null = contextTokens is split between fixed slots (llama.cpp -np).
     engine: string | null;
+    engineName: string | null;
+    engineVersion: string | null;
     sharedKv: boolean | null;
     poolTokens: number | null;
     // "on", "off", or an effort level ("max", "none") - Models_Benchmarks' vocabulary.
@@ -87,16 +94,6 @@ export interface ModelsServingAssignment {
     updatedAt: string;
 }
 
-// One element of the serving page's design: a box (card), a client (who asks a box)
-// or a rule (a numbered line). Edited over MCP (models_set_serving_design) and from the page.
-export interface ModelsServingDesign {
-    id: number;
-    kind: "box" | "client" | "rule";
-    name: string | null; title: string | null; role: string | null; body: string | null;
-    machines: string | null; slotOwners: string | null; asksBox: string | null;
-    delegatesTo: string | null; fallbackBox: string | null;
-    row: number; position: number; accent: string | null; hw: string | null;
-}
 export const splitList = (s: string | null | undefined): string[] =>
     (s ?? "").split(",").map(x => x.trim()).filter(Boolean);
 
@@ -124,6 +121,39 @@ export interface ModelsFitVerdict {
     capturedAt: string;
 }
 
+// A named place weights live ('Hot' -> /storage/hot/Models), as the server sees it.
+export interface ModelsStorageLocation {
+    id: number;
+    name: string;
+    path: string;
+    sortOrder: number;
+    notes: string | null;
+    lastScannedAt: string | null;
+    // Why the last refresh could not read the path; null = it could.
+    lastScanError: string | null;
+}
+
+// One top-level folder of a location, MEASURED by the last refresh. assigned = the
+// user chose modelId (null = not a model); otherwise it was matched by name.
+export interface ModelsStorageFolder {
+    id: number;
+    locationId: number;
+    folder: string;
+    sizeBytes: number;
+    modelId: number | null;
+    assigned: boolean;
+    // The Hugging Face repo the folder came from (typed, or detected from .hf-repo, a
+    // clone's origin or an HF cache folder name), the model it resolves to, and why not.
+    sourceRepo: string | null;
+    hfId: string | null;
+    hfError: string | null;
+    // The build that replaced this one (typed), and whether the source repo is gone from
+    // Hugging Face (404) - then this copy may be the last.
+    supersededBy: string | null;
+    upstreamRemoved: boolean;
+    scannedAt: string;
+}
+
 export interface ModelsBenchmark {
     id: number;
     // The model measured, and the row's own identity. modelId is the OPTIONAL
@@ -148,6 +178,8 @@ export interface ModelsBenchmark {
     mtp: boolean | null;
     vision: boolean | null;
     engine: string | null;
+    engineName: string | null;
+    engineVersion: string | null;
     weightsGb: number | null;
 
     capturedAt: string;
@@ -169,20 +201,24 @@ export interface ModelsBenchmark {
 // belongs to today: "acer veriton gn100" -> "Node A". From the Lab's component inventory, so a
 // pair's label is derived, never typed.
 export const tinOwnersFrom = (components: {
-    type: string; manufacturer?: string | null; model?: string | null; currentMachineName?: string | null;
+    type: string; manufacturer?: string | null; model?: string | null; nickname?: string | null; currentMachineName?: string | null;
 }[]): { name: string; text: string }[] =>
     components.filter(c => c.currentMachineName && c.model)
-        .map(c => ({ name: c.currentMachineName!, text: `${c.manufacturer ?? ""} ${c.model}`.toLowerCase() }));
+        // The nickname tells twins apart: both MSIs are "EDGEXPERT-13SUS", "MSI EdgeXpert 1" and "2".
+        .map(c => ({ name: c.currentMachineName!, text: `${c.manufacturer ?? ""} ${c.model} ${c.nickname ?? ""}`.toLowerCase() }));
 // A tin belongs to the Lab machine whose component text contains every word of it: the Lab
 // spells the Acer "Veriton VGN100-UD11 DGX Spark Workstation", a row says "Acer Veriton GN100".
 // Exactly one machine must match, or the tin is left unresolved (never a guess).
+// A bare number must be a whole token ("MSI EdgeXpert 1" is not in "EDGEXPERT-13SUS"); other words
+// may sit inside one ("GN100" in "VGN100-UD11").
 const ownerOf = (tin: string, owners: { name: string; text: string }[]): string | null => {
     const words = tin.toLowerCase().split(/\s+/).filter(Boolean);
-    const hits = new Set(owners.filter(o => words.every(w => o.text.includes(w))).map(o => o.name));
+    const has = (text: string, w: string) => /^\d+$/.test(w) ? text.split(/[^a-z0-9]+/).includes(w) : text.includes(w);
+    const hits = new Set(owners.filter(o => words.every(w => has(o.text, w))).map(o => o.name));
     return hits.size === 1 ? [...hits][0] : null;
 };
 // "Node A" + "Node B" -> "Nodes A+B": a shared leading word pluralised, the rest joined.
-// Names that share nothing are joined as they are ("Pris + Cheyenne").
+// Names that share nothing are joined as they are ("Desktop + Server").
 const pairName = (names: string[]): string => {
     const parts = names.map(n => n.trim().split(/\s+/));
     const head = parts[0][0];
@@ -204,8 +240,23 @@ export const machineLabel = (machines: Map<number, string>, b: ModelsBenchmark, 
     }
     return `${name} (${b.hardware})`;
 };
+// Every Lab machine behind a row: a pair run's tins resolved to their machines (Spark C and Spark D),
+// else the machine it was posted on. The column header describes all of them, not just the head.
+export const machinesOf = (machines: Map<number, string>, b: ModelsBenchmark, tinOwners?: { name: string; text: string }[]): string[] => {
+    const name = b.machineId == null ? null : (machines.get(b.machineId) ?? null);
+    const tins = (b.hardware ?? "").split(/\s\+\s/).map(t => t.trim()).filter(Boolean);
+    if (tins.length > 1 && tinOwners) {
+        const owners = tins.map(t => ownerOf(t, tinOwners));
+        if (owners.every(o => o != null) && new Set(owners).size === owners.length) return owners as string[];
+    }
+    return name ? [name] : [];
+};
 // The thinking setting of a row: the column when the submitter said so, else the config bag's
 // thinking_default (LLMSpeedTest wrote it there first), else null = not stated.
+// The engine as the row states it: name + version when the submitter sent them, else the full
+// engine string verbatim. Never parsed - a new runtime reads right the day it is posted.
+export const engineText = (r: { engine: string | null; engineName?: string | null; engineVersion?: string | null }): string | null =>
+    r.engineName ? [r.engineName, r.engineVersion].filter(Boolean).join(" ") : (r.engine?.trim() || null);
 export const thinkingOf = (b: ModelsBenchmark): string | null => {
     if (b.thinking) return b.thinking;
     try {

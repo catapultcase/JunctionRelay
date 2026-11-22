@@ -59,7 +59,7 @@ import HomelabRooms from "pages/lab/Rooms";
 import ConfigureMachine from "pages/lab/ConfigureMachine";
 import ModelsDashboard from "pages/models/Dashboard";
 import ModelsCatalog from "pages/models/Catalog";
-import ModelsServing from "pages/models/Serving";
+import ModelsServingControl from "pages/models/ServingControl";
 import ModelsBenchmarks from "pages/models/Benchmarks";
 import ModelsReports from "pages/models/Reports";
 import DocsConfigure from "pages/docs/Configure";
@@ -880,7 +880,7 @@ const AppRoutes: React.FC = () => {
 
                     <Route path="/models" element={<ModelsDashboard />} />
                     <Route path="/models/catalog" element={<ModelsCatalog />} />
-                    <Route path="/models/serving" element={<ModelsServing />} />
+                    <Route path="/models/serving" element={<ModelsServingControl />} />
                     <Route path="/models/benchmarks" element={<ModelsBenchmarks />} />
                     <Route path="/models/reports" element={<ModelsReports />} />
                     <Route path="/settings" element={<Settings />} />

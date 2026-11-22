@@ -43,8 +43,8 @@ namespace JunctionRelayServer.Services
             SELECT s.*,
                    COALESCE(NULLIF(c.Name, ''), COALESCE(NULLIF(TRIM(COALESCE(c.Manufacturer, '') || ' ' || COALESCE(c.Model, '')), ''), c.Nickname)) AS ComponentLabel,
                    (SELECT COUNT(*) FROM Lab_Placements p WHERE p.SpaceId = s.Id) AS PlacementCount,
-                   (SELECT COALESCE(SUM(COALESCE(p.HeightU, 0)), 0) FROM Lab_Placements p
-                     WHERE p.SpaceId = s.Id AND p.PositionU IS NOT NULL AND p.Face <> 'rear' AND p.OnPlacementId IS NULL) AS UsedU
+                   (SELECT COALESCE(SUM(u.H), 0) FROM (SELECT DISTINCT p.PositionU, COALESCE(p.HeightU, 0) AS H FROM Lab_Placements p
+                     WHERE p.SpaceId = s.Id AND p.PositionU IS NOT NULL AND p.Face <> 'rear' AND p.OnPlacementId IS NULL) u) AS UsedU
               FROM Lab_Spaces s
               LEFT JOIN Lab_Components c ON c.Id = s.ComponentId ";
 
@@ -72,9 +72,11 @@ namespace JunctionRelayServer.Services
 
             const string sql = @"
                 INSERT INTO Lab_Spaces (Name, Kind, ComponentId, ParentSpaceId, HeightU, WidthInches,
-                                        DepthInches, Rotation, Location, Status, SortOrder, Notes, CreatedAt, UpdatedAt)
+                                        DepthInches, Rotation, Location, Status, SortOrder, Notes, FrameColor, FrameWidth, FillColor,
+                                        CreatedAt, UpdatedAt)
                 VALUES (@Name, @Kind, @ComponentId, @ParentSpaceId, @HeightU, @WidthInches,
-                        @DepthInches, @Rotation, @Location, @Status, @SortOrder, @Notes, @CreatedAt, @UpdatedAt);
+                        @DepthInches, @Rotation, @Location, @Status, @SortOrder, @Notes, @FrameColor, @FrameWidth, @FillColor,
+                        @CreatedAt, @UpdatedAt);
                 SELECT last_insert_rowid();";
 
             return await _db.ExecuteScalarAsync<int>(sql, space);
@@ -88,7 +90,8 @@ namespace JunctionRelayServer.Services
                     Name = @Name, Kind = @Kind, ComponentId = @ComponentId,
                     ParentSpaceId = @ParentSpaceId, HeightU = @HeightU, WidthInches = @WidthInches,
                     DepthInches = @DepthInches, Rotation = @Rotation, Location = @Location, Status = @Status,
-                    SortOrder = @SortOrder, Notes = @Notes, UpdatedAt = @UpdatedAt
+                    SortOrder = @SortOrder, Notes = @Notes,
+                    FrameColor = @FrameColor, FrameWidth = @FrameWidth, FillColor = @FillColor, UpdatedAt = @UpdatedAt
                 WHERE Id = @Id";
             // SortOrder is editable: it decides the order rooms are drawn on the network page. Every caller
             // sends the whole space, order included.
@@ -194,6 +197,13 @@ namespace JunctionRelayServer.Services
                 return $"does not fit: U{placement.PositionU}-U{placement.PositionU + height - 1} " +
                        $"runs past the top of a {space.HeightU}U space";
 
+            // Side by side: an exact match of U and height is not a clash when the write asks for it (Beside),
+            // or when this placement already sits there and its U is not being changed.
+            var stored = placement.Id != 0 ? await GetPlacementByIdAsync(placement.Id) : null;
+            var unmoved = stored != null && stored.SpaceId == placement.SpaceId && stored.PositionU == placement.PositionU
+                          && (stored.HeightU ?? 1) == height && stored.Face == placement.Face && stored.OnPlacementId == null;
+            var shares = placement.Beside || unmoved;
+
             // ⚠️ Uses PlacementSelect, not SELECT * - the raw table has no OccupantLabel,
             // so an overlap reported "placement 65" instead of naming what is in the way.
             var clash = (await _db.QueryAsync<Model_Lab_Placement>(PlacementSelect + @"
@@ -202,6 +212,7 @@ namespace JunctionRelayServer.Services
                 new { placement.SpaceId, placement.Id, placement.Face }))
                 .FirstOrDefault(other =>
                 {
+                    if (shares && other.PositionU == placement.PositionU && (other.HeightU ?? 1) == height) return false;
                     var otherTop = other.PositionU!.Value + (other.HeightU ?? 1) - 1;
                     var thisTop = placement.PositionU.Value + height - 1;
                     return placement.PositionU <= otherTop && other.PositionU <= thisTop;
@@ -210,7 +221,9 @@ namespace JunctionRelayServer.Services
             if (clash != null)
                 return $"U{placement.PositionU} is taken on the {placement.Face} face by " +
                        $"'{clash.OccupantLabel ?? "placement " + clash.Id}' " +
-                       $"(U{clash.PositionU}-U{clash.PositionU + (clash.HeightU ?? 1) - 1})";
+                       $"(U{clash.PositionU}-U{clash.PositionU + (clash.HeightU ?? 1) - 1})" +
+                       (clash.PositionU == placement.PositionU && (clash.HeightU ?? 1) == height && !shares
+                           ? " - to put it side by side with that, in the same U, say so (beside)" : "");
 
             return null;
         }

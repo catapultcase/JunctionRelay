@@ -17,7 +17,6 @@
  * along with JunctionRelay. If not, see <https://www.gnu.org/licenses/>.
  */
 
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using JunctionRelayServer.Services;
 using JunctionRelayServer.Utils;
@@ -170,7 +169,6 @@ namespace JunctionRelayServer.Controllers
         // THUMBNAIL RETRIEVAL AND DELETION
         // ============================================================================
 
-        [AllowAnonymous]
         [HttpGet("{id}/thumbnail")]
         public async Task<ActionResult> GetThumbnail(int id)
         {
@@ -192,10 +190,6 @@ namespace JunctionRelayServer.Controllers
 
                 if (!System.IO.File.Exists(thumbnailPath))
                 {
-                    // File missing, update database
-                    frameLayout.HasThumbnail = false;
-                    frameLayout.ThumbnailPath = null;
-                    await _frameLayoutService.UpdateFrameLayoutAsync(frameLayout);
                     return NotFound(new { message = "Thumbnail file not found" });
                 }
 

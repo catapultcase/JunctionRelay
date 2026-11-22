@@ -55,22 +55,178 @@ interface McpStatus {
     serverAuthOpen: boolean;
     toolCount: number;
     tools: McpTool[];
+    // The Integration key: accepted on /api/serving only (read a serving contract, report what was applied).
+    integrationKey?: KeyState;
 }
 
-const Settings_LabMcp: React.FC = () => {
-    const [status, setStatus] = useState<McpStatus | null>(null);
-    const [loading, setLoading] = useState(true);
-    const [busy, setBusy] = useState(false);
+interface KeyState {
+    enabled?: boolean;
+    configured: boolean;
+    locked: boolean;
+    protection: 'dataprotection' | 'password' | null;
+}
 
+type Notify = (msg: string, severity?: AlertColor) => void;
+
+// One key's unlock, set/replace and clear controls. The local key and the integration key are the
+// same form over two sets of routes (`base`).
+const KeyForm: React.FC<{
+    base: string;
+    label: string;
+    helperText: string;
+    clearLabel: string;
+    clearedMessage: string;
+    state: KeyState | null | undefined;
+    notify: Notify;
+    onChanged: () => Promise<void>;
+}> = ({ base, label, helperText, clearLabel, clearedMessage, state, notify, onChanged }) => {
+    const [busy, setBusy] = useState(false);
     const [key, setKey] = useState('');
     const [usePassword, setUsePassword] = useState(false);
     const [password, setPassword] = useState('');
     const [unlockPassword, setUnlockPassword] = useState('');
 
+    const send = async (method: 'POST' | 'DELETE', path: string, body: unknown, ok: string) => {
+        setBusy(true);
+        try {
+            const res = await fetch(path, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            if (!res.ok) {
+                notify(await res.text() || `Request failed (${res.status})`, 'error');
+                return false;
+            }
+            await onChanged();
+            notify(ok);
+            return true;
+        } catch (err) {
+            notify(err instanceof Error ? err.message : String(err), 'error');
+            return false;
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    // The server rejects weak keys (24+ chars, 8+ distinct). Rather than make the
+    // operator invent something that clears that bar, offer one. Shown in the clear so
+    // it can be copied into the other app's config — it is about to be typed into
+    // another app anyway, and it is only ever displayed before being saved.
+    const handleGenerate = async () => {
+        try {
+            const res = await fetch(`${base}/suggest`);
+            if (!res.ok) throw new Error('Could not generate a key');
+            const { key: generated } = await res.json();
+            setKey(generated);
+        } catch {
+            setKey('');
+        }
+    };
+
+    const handleSave = async () => {
+        if (!key.trim()) { notify('Enter a key first.', 'warning'); return; }
+        if (usePassword && !password) { notify('Enter a password, or untick password protection.', 'warning'); return; }
+
+        const done = await send('POST', base,
+            { key: key.trim(), password: usePassword ? password : null },
+            `${label} saved.`);
+        if (done) { setKey(''); setPassword(''); setUsePassword(false); }
+    };
+
+    const handleUnlock = async () => {
+        if (!unlockPassword) { notify('Enter the password.', 'warning'); return; }
+        const done = await send('POST', `${base}/unlock`, { password: unlockPassword }, 'Unlocked.');
+        if (done) setUnlockPassword('');
+    };
+
+    return (
+        <>
+            {state?.locked && (
+                <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start', mb: 2 }}>
+                    <TextField
+                        size="small" type="password" label="Password" value={unlockPassword}
+                        onChange={(e) => setUnlockPassword(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') handleUnlock(); }}
+                        sx={{ maxWidth: 280 }} disabled={busy}
+                    />
+                    <Button variant="contained" onClick={handleUnlock} disabled={busy}>Unlock</Button>
+                </Box>
+            )}
+
+            <Typography variant="subtitle2" sx={{ mb: 1 }}>
+                {state?.configured ? 'Replace key' : 'Set key'}
+            </Typography>
+
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, maxWidth: 520 }}>
+                <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start' }}>
+                    <TextField
+                        size="small" type="text" label={label} value={key}
+                        onChange={(e) => setKey(e.target.value)}
+                        disabled={busy}
+                        sx={{ flex: 1 }}
+                        helperText={helperText}
+                    />
+                    <Button variant="outlined" onClick={handleGenerate} disabled={busy} sx={{ mt: 0.5 }}>
+                        Generate
+                    </Button>
+                </Box>
+
+                <Tooltip title="Encrypts the key with a password only you know. The server cannot use the key after a restart until you unlock it here.">
+                    <FormControlLabel
+                        control={
+                            <Checkbox
+                                checked={usePassword}
+                                onChange={(e) => setUsePassword(e.target.checked)}
+                                disabled={busy}
+                            />
+                        }
+                        label="Protect with a password"
+                    />
+                </Tooltip>
+
+                {usePassword && (
+                    <>
+                        <TextField
+                            size="small" type="password" label="Password" value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            disabled={busy}
+                        />
+                        <Alert severity="warning">
+                            The password is <strong>never stored</strong>. If you lose it the key cannot
+                            be recovered &mdash; you would set a new one. The endpoint will also be locked
+                            after every restart until you unlock it.
+                        </Alert>
+                    </>
+                )}
+
+                <Box sx={{ display: 'flex', gap: 1 }}>
+                    <Button variant="contained" onClick={handleSave} disabled={busy}>
+                        {state?.configured ? 'Replace' : 'Save'}
+                    </Button>
+                    {state?.configured && (
+                        <Button
+                            variant="outlined" color="error" disabled={busy}
+                            onClick={() => send('DELETE', base, undefined, clearedMessage)}
+                        >
+                            {clearLabel}
+                        </Button>
+                    )}
+                </Box>
+            </Box>
+        </>
+    );
+};
+
+
+const Settings_LabMcp: React.FC = () => {
+    const [status, setStatus] = useState<McpStatus | null>(null);
+    const [loading, setLoading] = useState(true);
+
     const [snack, setSnack] = useState<string | null>(null);
     const [snackSeverity, setSnackSeverity] = useState<AlertColor>('success');
 
-    const notify = (msg: string, severity: AlertColor = 'success') => {
+    const notify: Notify = (msg, severity = 'success') => {
         setSnackSeverity(severity);
         setSnack(msg);
     };
@@ -88,77 +244,11 @@ const Settings_LabMcp: React.FC = () => {
 
     useEffect(() => { load(); }, [load]);
 
-    const post = async (path: string, body: unknown, ok: string) => {
-        setBusy(true);
-        try {
-            const res = await fetch(path, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            });
-            if (!res.ok) {
-                notify(await res.text() || `Request failed (${res.status})`, 'error');
-                return false;
-            }
-            setStatus(await res.json());
-            notify(ok);
-            return true;
-        } catch (err) {
-            notify(err instanceof Error ? err.message : String(err), 'error');
-            return false;
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    // The server rejects weak keys (24+ chars, 8+ distinct). Rather than make the
-    // operator invent something that clears that bar, offer one. Shown in the clear so
-    // it can be copied into the assistant's config — it is about to be typed into
-    // another app anyway, and it is only ever displayed before being saved.
-    const handleGenerate = async () => {
-        try {
-            const res = await fetch('/api/lab/mcp/key/suggest');
-            if (!res.ok) throw new Error('Could not generate a key');
-            const { key: generated } = await res.json();
-            setKey(generated);
-        } catch {
-            setKey('');
-        }
-    };
-
-    const handleSave = async () => {
-        if (!key.trim()) { notify('Enter a key first.', 'warning'); return; }
-        if (usePassword && !password) { notify('Enter a password, or untick password protection.', 'warning'); return; }
-
-        const done = await post('/api/lab/mcp/key',
-            { key: key.trim(), password: usePassword ? password : null },
-            'MCP key saved.');
-        if (done) { setKey(''); setPassword(''); setUsePassword(false); }
-    };
-
-    const handleUnlock = async () => {
-        if (!unlockPassword) { notify('Enter the password.', 'warning'); return; }
-        const done = await post('/api/lab/mcp/key/unlock', { password: unlockPassword }, 'Unlocked.');
-        if (done) setUnlockPassword('');
-    };
-
-    const handleClear = async () => {
-        setBusy(true);
-        try {
-            const res = await fetch('/api/lab/mcp/key', { method: 'DELETE' });
-            if (!res.ok) { notify(await res.text() || `Request failed (${res.status})`, 'error'); return; }
-            setStatus(await res.json());
-            notify('MCP key cleared. The endpoint no longer responds.');
-        } catch (err) {
-            notify(err instanceof Error ? err.message : String(err), 'error');
-        } finally {
-            setBusy(false);
-        }
-    };
-
     if (loading) {
         return <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}><CircularProgress /></Box>;
     }
+
+    const integration = status?.integrationKey;
 
     return (
         <Box>
@@ -166,6 +256,13 @@ const Settings_LabMcp: React.FC = () => {
                 Gives AI assistants structured access to your Lab inventory over MCP. The key is
                 required on every request and is stored encrypted &mdash; it is never displayed again
                 once saved.
+            </Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                Two keys, for two kinds of client. The <strong>MCP key</strong> is for AI assistants
+                that manage the lab: it opens every tool, including the ones that load and swap
+                models. The <strong>Integration key</strong> below is for OpenCode, Open WebUI,
+                ClankerShift Clankers and your own scripts. Give integrations the Integration key,
+                never the MCP key.
             </Typography>
 
             {/* Current state */}
@@ -208,79 +305,59 @@ const Settings_LabMcp: React.FC = () => {
                 </Alert>
             )}
 
-            {/* Unlock */}
-            {status?.locked && (
-                <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start', mb: 2 }}>
-                    <TextField
-                        size="small" type="password" label="Password" value={unlockPassword}
-                        onChange={(e) => setUnlockPassword(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === 'Enter') handleUnlock(); }}
-                        sx={{ maxWidth: 280 }} disabled={busy}
-                    />
-                    <Button variant="contained" onClick={handleUnlock} disabled={busy}>Unlock</Button>
-                </Box>
-            )}
-
             <Divider sx={{ my: 2 }} />
 
-            {/* Set / replace */}
-            <Typography variant="subtitle2" sx={{ mb: 1 }}>
-                {status?.configured ? 'Replace key' : 'Set key'}
+            <KeyForm
+                base="/api/lab/mcp/key"
+                label="MCP key"
+                helperText="At least 24 characters. This key is the only thing protecting the MCP endpoint, which is often reachable from the internet — generate one rather than inventing it."
+                clearLabel="Clear"
+                clearedMessage="MCP key cleared. The endpoint no longer responds."
+                state={status}
+                notify={notify}
+                onChanged={load}
+            />
+
+            {/* Integration key */}
+            <Divider sx={{ my: 2 }} />
+            <Typography variant="subtitle1" sx={{ mb: 0.5 }}>Integration key</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                A read-only key for integrations (OpenCode, Open WebUI, ClankerShift Clankers and
+                your own scripts): it can read what each model server is serving and report what was
+                applied (<code>/api/serving</code>), and nothing else. It is refused on{' '}
+                <code>/mcp</code>, so it cannot load or swap a model. Give integrations this key, not
+                the MCP key. Stored encrypted and never displayed again once saved.
             </Typography>
 
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, maxWidth: 520 }}>
-                <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start' }}>
-                    <TextField
-                        size="small" type="text" label="MCP key" value={key}
-                        onChange={(e) => setKey(e.target.value)}
-                        disabled={busy}
-                        sx={{ flex: 1 }}
-                        helperText="At least 24 characters. This key is the only thing protecting the MCP endpoint, which is often reachable from the internet — generate one rather than inventing it."
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', mb: 2 }}>
+                <Chip
+                    size="small"
+                    icon={integration?.enabled ? <CheckCircleIcon /> : <CancelIcon />}
+                    label={integration?.enabled ? 'Serving' : integration?.locked ? 'Locked' : 'Not configured'}
+                    color={integration?.enabled ? 'success' : integration?.locked ? 'warning' : 'default'}
+                    variant="outlined"
+                />
+                {integration?.configured && (
+                    <Chip
+                        size="small"
+                        icon={integration.protection === 'password' ? <LockIcon /> : <LockOpenIcon />}
+                        label={integration.protection === 'password' ? 'Password protected' : 'Encrypted at rest'}
+                        variant="outlined"
                     />
-                    <Button variant="outlined" onClick={handleGenerate} disabled={busy} sx={{ mt: 0.5 }}>
-                        Generate
-                    </Button>
-                </Box>
-
-                <Tooltip title="Encrypts the key with a password only you know. The server cannot use the key after a restart until you unlock it here.">
-                    <FormControlLabel
-                        control={
-                            <Checkbox
-                                checked={usePassword}
-                                onChange={(e) => setUsePassword(e.target.checked)}
-                                disabled={busy}
-                            />
-                        }
-                        label="Protect with a password"
-                    />
-                </Tooltip>
-
-                {usePassword && (
-                    <>
-                        <TextField
-                            size="small" type="password" label="Password" value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            disabled={busy}
-                        />
-                        <Alert severity="warning">
-                            The password is <strong>never stored</strong>. If you lose it the key cannot
-                            be recovered &mdash; you would set a new one. The endpoint will also be locked
-                            after every restart until you unlock it.
-                        </Alert>
-                    </>
                 )}
-
-                <Box sx={{ display: 'flex', gap: 1 }}>
-                    <Button variant="contained" onClick={handleSave} disabled={busy}>
-                        {status?.configured ? 'Replace' : 'Save'}
-                    </Button>
-                    {status?.configured && (
-                        <Button variant="outlined" color="error" onClick={handleClear} disabled={busy}>
-                            Clear
-                        </Button>
-                    )}
-                </Box>
+                <Chip size="small" label="/api/serving" sx={{ fontFamily: 'monospace' }} variant="outlined" />
             </Box>
+
+            <KeyForm
+                base="/api/lab/mcp/integration-key"
+                label="Integration key"
+                helperText="At least 24 characters. Generate one, save it, and put it in each integration's key file or key setting (OpenCode's keyFile, Open WebUI's JR_KEY, a Clanker's secret file)."
+                clearLabel="Revoke"
+                clearedMessage="Integration key revoked. Integrations using it are refused."
+                state={integration}
+                notify={notify}
+                onChanged={load}
+            />
 
             {/* Tools actually being served */}
             {status?.enabled && status.tools.length > 0 && (

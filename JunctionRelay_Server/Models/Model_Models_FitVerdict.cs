@@ -31,6 +31,10 @@ namespace JunctionRelayServer.Models
 
         public int ModelId { get; set; }
 
+        // The model's Hugging Face id - the DURABLE link. ModelId is a cached pointer that
+        // goes stale when a catalog row is deleted; JR re-points it by HfId. Stamped, never typed.
+        public string? HfId { get; set; }
+
         // Soft ref to Lab_Machines.Id — the box the setup cannot serve on.
         public int MachineId { get; set; }
 

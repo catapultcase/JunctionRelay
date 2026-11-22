@@ -40,7 +40,6 @@ namespace JunctionRelayServer.Controllers
         {
             try
             {
-                // Console.WriteLine($"[AUTH_CALLBACK] Received callback: code={code}, state={state}");
                 return await _cloudAuthService.HandleCallbackAsync(code, state, HttpContext);
             }
             catch (Exception ex)

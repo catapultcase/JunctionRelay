@@ -24,7 +24,13 @@ namespace JunctionRelayServer.Models
         public int Id { get; set; }
         public string Name { get; set; } = string.Empty;         // spoken name, e.g. "the desktop"
         public string? Hostname { get; set; }                    // what the machine actually reports
-        public string? Kind { get; set; }                        // Desktop | Laptop | Server | NAS | SBC | Mini PC | Console | Appliance | Other
+        public string? Kind { get; set; }                        // Desktop | Laptop | Server | NAS | SBC | Mini PC | Console | Appliance | Placeholder | Other
+
+        // A Placeholder is not hardware: a name to point at ('2x Sparks') where a model runs
+        // on a layout rather than one box. Runs on, the serving map and benchmarks can pick
+        // it; the hardware views (network, rooms, spaces, backups, briefing, cloud mirror) skip it.
+        public const string PlaceholderKind = "Placeholder";
+        public bool IsPlaceholder => string.Equals(Kind, PlaceholderKind, StringComparison.OrdinalIgnoreCase);
         public string? Role { get; set; }                        // NAS, gaming, LLM box, HTPC…
         public string Status { get; set; } = "active";           // active | incoming | retiring | retired
         public string? OS { get; set; }

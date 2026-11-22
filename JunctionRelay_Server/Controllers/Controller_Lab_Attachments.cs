@@ -204,6 +204,7 @@ namespace JunctionRelayServer.Controllers
         {
             try
             {
+                Response.Headers["X-Content-Type-Options"] = "nosniff";
                 var ticket = _tickets.RedeemDownload(token);
                 if (ticket == null)
                     return NotFound("That download ticket is unknown, already used, or expired. " +
@@ -214,7 +215,7 @@ namespace JunctionRelayServer.Controllers
 
                 var path = _store.PathFor(attachment);
                 if (!System.IO.File.Exists(path)) return NotFound("Stored file is missing on disk.");
-                return PhysicalFile(path, attachment.ContentType ?? "application/octet-stream", attachment.FileName);
+                return Service_Lab_Attachment_Store.BuildDownload(Response, path, attachment, wantInline: false);
             }
             catch (Exception ex)
             {
@@ -228,18 +229,17 @@ namespace JunctionRelayServer.Controllers
         {
             try
             {
+                Response.Headers["X-Content-Type-Options"] = "nosniff";
                 var attachment = await _attachmentsDb.GetAttachmentByIdAsync(id);
                 if (attachment == null) return NotFound($"Attachment {id} not found.");
 
                 var path = Path.Combine(_storageDir, attachment.StoredName);
                 if (!System.IO.File.Exists(path)) return NotFound("Stored file is missing on disk.");
 
-                // inline=true omits the download filename so the Content-Disposition stays
-                // inline and the browser renders the file (PDF viewer) instead of saving it.
-                if (inline)
-                    return PhysicalFile(path, attachment.ContentType ?? "application/octet-stream");
-
-                return PhysicalFile(path, attachment.ContentType ?? "application/octet-stream", attachment.FileName);
+                // inline=true renders the file (PDF viewer, image) instead of saving it - but only
+                // for an allow-listed type. The stored ContentType is NOT trusted: anything else
+                // (HTML, SVG, ...) is an octet-stream attachment whatever the client claimed.
+                return Service_Lab_Attachment_Store.BuildDownload(Response, path, attachment, inline);
             }
             catch (Exception ex)
             {

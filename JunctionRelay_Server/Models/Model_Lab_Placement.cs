@@ -42,6 +42,12 @@ namespace JunctionRelayServer.Models
         public int? OnPlacementId { get; set; }
         public string Face { get; set; } = "front";         // front | rear | both
 
+        // SIDE BY SIDE: asked for on a write, never stored. It lets this placement take EXACTLY the U of
+        // what is already there on that face (same bottom U, same height) - two half-width units in one U,
+        // neither inside the other. Anything but an exact match is still an overlap and refused. A placement
+        // that already shares its U keeps it on later edits that leave its U alone, without asking again.
+        public bool Beside { get; set; }
+
         // ⚠️ VISUAL ONLY, and INDEPENDENT of the space's own rotation. The rack can be mounted
         // turned, and a unit inside it can be mounted turned as well - a shelf or a Pi tray put
         // in sideways. Neither changes U numbering, occupancy or fit.

@@ -1,19 +1,10 @@
-# =============================
-# ESP32 Arduino CLI Build Artifacts
-# =============================
-Stash/Compile_ESP32/builds/
+# Stash/ left the repo on 2026-11-15 (toolchains, release zips and layout zips, archived off-repo).
+# A local Stash/ stays untracked.
+Stash/
 
-# =============================
-# Build zips
-# =============================
-Stash/Github_Releases/publish/
-Stash/Github_Releases/Archived/
-Stash/Github_Releases/build-staging/
-Stash/Github_Releases/build-staging-*/
-Stash/Github_Releases/steamcmd/
-Stash/Github_Releases/dumps/
-Stash/Github_Releases/steam/output/
-Stash/Github_Releases/cache/
+# Python caches
+__pycache__/
+*.pyc
 
 # =============================
 # Build results
@@ -106,8 +97,6 @@ docker-compose.*
 *.env
 secrets.dev.yaml
 values.dev.yaml
-Stash/Waveform3_Linux/
-Stash/Waveform3_Linux.tar.gz
 
 # =============================
 # Claude Code (per-machine local settings)

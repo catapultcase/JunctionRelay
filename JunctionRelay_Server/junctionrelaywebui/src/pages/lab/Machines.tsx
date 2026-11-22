@@ -62,7 +62,8 @@ import LabMachineTableRow from '../../components/Lab_Machine_TableRow';
 import LabMachineCard from '../../components/Lab_Machine_Card';
 import LabMachineAddModal from '../../components/Lab_Machine_AddModal';
 import LabMachineGroupDialog, { type MachineGroup, machineFieldValue } from '../../components/Lab_Machine_GroupDialog';
-import { type LabMachine, MACHINE_COLUMNS } from '../../components/Lab_Machines_Helpers';
+import { type LabMachine, MACHINE_COLUMNS, PLACEHOLDER_KIND } from '../../components/Lab_Machines_Helpers';
+
 import { errorMessage } from '../../utils/errors';
 
 type ViewMode = 'table' | 'standard' | 'mini';
@@ -81,6 +82,7 @@ interface MachineGroupRow {
     name: string;
     field: string;
     rolesJson: string;   // JSON array of the matched values
+    appliesTo?: string;
 }
 
 /** The value a machines-table column sorts on. */
@@ -163,7 +165,8 @@ const HomelabMachines = () => {
             const parsed: unknown = JSON.parse(g.rolesJson || '[]');
             if (Array.isArray(parsed)) values = parsed.filter((v): v is string => typeof v === 'string');
         } catch { /* keep empty */ }
-        return { id: g.id, name: g.name, field: g.field || 'role', values };
+        const a = g.appliesTo === 'matrix' || g.appliesTo === 'both' ? g.appliesTo : 'machines';
+        return { id: g.id, name: g.name, field: g.field || 'role', values, appliesTo: a };
     };
 
     const fetchGroups = useCallback(async () => {
@@ -301,7 +304,7 @@ const HomelabMachines = () => {
             const response = await fetch(isEdit ? `/api/lab/machine-groups/${g.id}` : '/api/lab/machine-groups', {
                 method: isEdit ? 'PUT' : 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: g.id ?? 0, name: g.name, field: g.field, rolesJson: JSON.stringify(g.values) }),
+                body: JSON.stringify({ id: g.id ?? 0, name: g.name, field: g.field, rolesJson: JSON.stringify(g.values), appliesTo: g.appliesTo }),
             });
             if (!response.ok) throw new Error(await response.text());
             fetchGroups();
@@ -354,19 +357,32 @@ const HomelabMachines = () => {
         });
     }, [sortState]);
 
+    // Hide placeholders ('2x Sparks' - a name for a layout, not hardware): on by default,
+    // remembered. They stay pickable wherever a model points at a machine.
+    const [hidePlaceholders, setHidePlaceholders] = useState<boolean>(() => {
+        try { return localStorage.getItem("lab_machines_hide_placeholders") !== "false"; } catch { return true; }
+    });
+    useEffect(() => {
+        try { localStorage.setItem("lab_machines_hide_placeholders", String(hidePlaceholders)); } catch { /* unavailable */ }
+    }, [hidePlaceholders]);
+    const placeholderCount = machines.filter(m => m.kind === PLACEHOLDER_KIND).length;
+    const listed = useMemo(() => hidePlaceholders ? machines.filter(m => m.kind !== PLACEHOLDER_KIND) : machines,
+        [machines, hidePlaceholders]);
+
     // Grouped view model: each group with its (sorted) members, plus Ungrouped
     const groupedMachines = useMemo(() => {
         if (!groupingEnabled) return null;
-        const buckets = groups.map(g => ({
+        // A matrix-only group belongs to the Benchmarks matrix and never duplicates a machine here.
+        const buckets = groups.filter(g => g.appliesTo !== 'matrix').map(g => ({
             group: g,
-            items: sortMachines(machines.filter(m => g.values.includes(machineFieldValue(m, g.field)))),
+            items: sortMachines(listed.filter(m => g.values.includes(machineFieldValue(m, g.field)))),
         }));
         const groupedIds = new Set(buckets.flatMap(b => b.items.map(m => m.id)));
-        const ungrouped = sortMachines(machines.filter(m => !groupedIds.has(m.id)));
+        const ungrouped = sortMachines(listed.filter(m => !groupedIds.has(m.id)));
         return { buckets, ungrouped };
-    }, [groupingEnabled, groups, machines, sortMachines]);
+    }, [groupingEnabled, groups, listed, sortMachines]);
 
-    const sortedMachines = useMemo(() => sortMachines(machines), [machines, sortMachines]);
+    const sortedMachines = useMemo(() => sortMachines(listed), [listed, sortMachines]);
 
     // Standard: equal-width cards, max 4 per row; mini keeps compact fixed tiles.
     const getGridColumns = () =>
@@ -521,6 +537,20 @@ const HomelabMachines = () => {
                         {!isMobile && (
                             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }} onClick={(e) => e.stopPropagation()}>
                                 {/* 1. Switches */}
+                                {placeholderCount > 0 && (
+                                    <FormControlLabel
+                                        onClick={(e) => e.stopPropagation()}
+                                        control={
+                                            <Switch
+                                                checked={hidePlaceholders}
+                                                onChange={(e) => setHidePlaceholders(e.target.checked)}
+                                                size="small"
+                                            />
+                                        }
+                                        label={<Typography variant="body2">Hide placeholders ({placeholderCount})</Typography>}
+                                        sx={{ margin: 0 }}
+                                    />
+                                )}
                                 <FormControlLabel
                                     control={
                                         <Switch

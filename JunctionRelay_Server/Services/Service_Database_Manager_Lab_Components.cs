@@ -64,7 +64,7 @@ namespace JunctionRelayServer.Services
         public static async Task<bool> StandaloneInUseAsync(IDbConnection db, int componentId) =>
             await db.ExecuteScalarAsync<int>(@"
                 SELECT (SELECT COUNT(*) FROM Lab_Placements WHERE ComponentId = @Id AND Status = 'installed')
-                     + (SELECT COUNT(*) FROM Lab_Network_Nodes WHERE ComponentId = @Id AND Status = 'live')",
+                     + (SELECT COUNT(*) FROM Lab_Network_Nodes WHERE ComponentId = @Id AND Status = 'live' AND PlanId = 0)",
                 new { Id = componentId }) > 0;
 
         public static async Task SyncStandaloneStatusAsync(IDbConnection db, int? componentId)

@@ -125,42 +125,8 @@ namespace JunctionRelayServer.Services
                     UpdatedAt = @UpdatedAt
                 WHERE Id = @Id";
 
-            var oldName = await _db.ExecuteScalarAsync<string?>("SELECT Name FROM Lab_Machines WHERE Id = @Id", new { machine.Id });
-            var renamed = oldName != null && !string.Equals(oldName, machine.Name, StringComparison.Ordinal);
-            var designRows = renamed ? await ServingDesignRenamesAsync(oldName!, machine.Name) : new List<(int Id, string Machines)>();
             machine.UpdatedAt = DateTime.UtcNow;
-            using var tx = _db.BeginTransaction();
-            try
-            {
-                var rows = await _db.ExecuteAsync(sql, machine, tx);
-                if (rows > 0)
-                    foreach (var (id, machines) in designRows)
-                        await _db.ExecuteAsync("UPDATE Models_Serving_Design SET Machines = @M, UpdatedAt = @Now WHERE Id = @Id",
-                            new { M = machines, Now = DateTime.UtcNow, Id = id }, tx);
-                tx.Commit();
-                return rows > 0;
-            }
-            catch
-            {
-                tx.Rollback();
-                throw;
-            }
-        }
-
-        // The serving page's boxes list their machines by name (Models_Serving_Design.Machines), so a rename
-        // carries into them or the cards lose their machines. The Models module is optional: no table, no rows.
-        private async Task<List<(int Id, string Machines)>> ServingDesignRenamesAsync(string oldName, string newName)
-        {
-            var result = new List<(int Id, string Machines)>();
-            if (await _db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'Models_Serving_Design'") == 0) return result;
-            var rows = (await _db.QueryAsync<(int Id, string? Machines)>("SELECT Id, Machines FROM Models_Serving_Design WHERE Machines IS NOT NULL")).ToList();
-            foreach (var (id, machines) in rows)
-            {
-                var parts = machines!.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0).ToList();
-                if (!parts.Any(p => string.Equals(p, oldName, StringComparison.OrdinalIgnoreCase))) continue;
-                result.Add((id, string.Join(", ", parts.Select(p => string.Equals(p, oldName, StringComparison.OrdinalIgnoreCase) ? newName : p))));
-            }
-            return result;
+            return await _db.ExecuteAsync(sql, machine) > 0;
         }
 
         // Hard delete = eradicating a mistaken machine. Components are shelved, and the

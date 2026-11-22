@@ -53,15 +53,11 @@ export const useAppVersion = (): VersionInfo => {
 
                         // Step 3: Compare versions
                         if (currentVersion && latestVersion && currentVersion !== latestVersion) {
-                            // More sophisticated version comparison supporting 3-part and 4-part versions
-                            const parseVersion = (version: string) => {
-                                const parts = version.replace(/^v/, "").split('.').map(Number);
-                                return parts[0] * 1000000 + (parts[1] || 0) * 10000 + (parts[2] || 0) * 100 + (parts[3] || 0);
-                            };
-
-                            const currentVersionNum = parseVersion(currentVersion);
-                            const latestVersionNum = parseVersion(latestVersion);
-                            setIsOutdated(currentVersionNum < latestVersionNum);
+                            // Number by number, so 0.9.0.289 is older than 0.9.2.15.
+                            const parts = (text: string) => text.replace(/^v/, "").split('.').map(Number);
+                            const current = parts(currentVersion), offered = parts(latestVersion);
+                            const differs = [0, 1, 2, 3].find(i => (current[i] || 0) !== (offered[i] || 0));
+                            setIsOutdated(differs !== undefined && (current[differs] || 0) < (offered[differs] || 0));
                         } else {
                             setIsOutdated(false);
                         }

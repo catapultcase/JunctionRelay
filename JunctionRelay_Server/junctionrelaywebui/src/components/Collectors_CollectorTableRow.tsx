@@ -163,7 +163,7 @@ const CollectorTableRow = memo(({
                 if (!collector.lastTested) {
                     return <Typography variant="body2" color="text.secondary">Never</Typography>;
                 }
-                const lastTestedDate = new Date(collector.lastTested + 'Z');
+                const lastTestedDate = new Date(/Z$|[+-]\d\d:\d\d$/.test(collector.lastTested) ? collector.lastTested : collector.lastTested + 'Z');
                 return (
                     <Tooltip title={lastTestedDate.toLocaleString()}>
                         <Typography variant="body2">

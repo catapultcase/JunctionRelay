@@ -105,7 +105,8 @@ namespace JunctionRelayServer.Services
             var lab = share.Homelab.Enabled ? share.Homelab : new Model_Lab_CloudShare.HomelabShare();
             var mod = share.Models.Enabled ? share.Models : new Model_Lab_CloudShare.ModelsShare();
 
-            var machines = (await sp.GetRequiredService<Service_Database_Manager_Lab_Machines>().GetAllMachinesAsync()).ToList();
+            // Placeholders ("2x Sparks") are not hardware: the mirror carries machines only.
+            var machines = (await sp.GetRequiredService<Service_Database_Manager_Lab_Machines>().GetAllMachinesAsync()).Where(m => !m.IsPlaceholder).ToList();
             var components = (await sp.GetRequiredService<Service_Database_Manager_Lab_Components>().GetAllComponentsAsync()).ToList();
             var movements = (await sp.GetRequiredService<Service_Database_Manager_Lab_Components>().GetAllMovementsAsync()).ToList();
             var types = (await sp.GetRequiredService<Service_Database_Manager_Lab_ComponentTypes>().GetAllAsync(includeRetired: true)).ToList();
@@ -117,6 +118,7 @@ namespace JunctionRelayServer.Services
             var groups = (await sp.GetRequiredService<Service_Database_Manager_Lab_MachineGroups>().GetAllGroupsAsync()).ToList();
             var modelsCatalog = (await sp.GetRequiredService<Service_Database_Manager_Models_Catalog>().GetAllAsync()).ToList();
             var modelsServing = (await sp.GetRequiredService<Service_Database_Manager_Models_Serving>().GetAllAsync()).ToList();
+            Model_Models_Summary? summary = await sp.GetRequiredService<Service_Database_Manager_Models_Summary>().GetAsync();
 
             // Fit verdicts never leave this machine; benchmark results leave only when the user shares
             // them (v6). Cited reference scores are catalog facts about the checkpoint.
@@ -127,7 +129,7 @@ namespace JunctionRelayServer.Services
             // machines that serve a model go up by id and NAME only, so the map can be read.
             if (!mod.Enabled) { modelsCatalog.Clear(); modelsServing.Clear(); referenceScores.Clear(); benchmarks.Clear(); }
             if (!mod.Benchmarks) benchmarks.Clear();
-            if (!mod.Serving) modelsServing.Clear();
+            if (!mod.Enabled || !mod.Serving) { modelsServing.Clear(); summary = null; }
             if (!mod.Scores) referenceScores.Clear();
             if (!lab.Enabled)
             {
@@ -241,8 +243,13 @@ namespace JunctionRelayServer.Services
                         Quant = s.Quant, ContextTokens = s.ContextTokens, Slots = s.Slots,
                         KvPrecision = s.KvPrecision, Mtp = s.Mtp, Vision = s.Vision,
                         WeightsGb = s.WeightsGb,
+                        Thinking = s.Thinking, Engine = s.Engine,
+                        SharedKv = s.SharedKv, PoolTokens = s.PoolTokens,
+                        CardLabel = s.CardLabel, CardOrder = s.CardOrder, SharesWith = s.SharesWith,
                         CreatedAt = s.CreatedAt, UpdatedAt = s.UpdatedAt
                     }).ToList(),
+                    Summary = string.IsNullOrWhiteSpace(summary?.Body) ? null
+                        : new SyncModelsSummary { Body = summary.Body, UpdatedAt = summary.UpdatedAt },
                     // Speeds measured here - only when the user shares benchmark results.
                     Benchmarks = benchmarks.Select(b => new SyncModelsBenchmark
                     {
@@ -414,8 +421,9 @@ namespace JunctionRelayServer.Services
                             Description = "The AI models you keep: their names, family, size, quantisations and context length.",
                             Fields = { ["Catalog"] = FieldsOf(typeof(SyncModelsCatalogEntry)) } },
                         new() { Key = "serving", Label = "Serving map",
-                            Description = "Which machine runs which model, and its settings (quant, context, slots). This also shares the names of those machines, even if Homelab is not shared.",
-                            Fields = { ["Serving"] = FieldsOf(typeof(SyncModelsServingAssignment)), ["Machines"] = new() { "Name" } } },
+                            Description = "Which machine runs which model, and its settings (quant, context, slots, engine build, thinking, shared-KV pool, presets) and the Models dashboard's findings. This also shares the names of those machines, even if Homelab is not shared.",
+                            Fields = { ["Serving"] = FieldsOf(typeof(SyncModelsServingAssignment)),
+                                       ["Findings"] = FieldsOf(typeof(SyncModelsSummary)), ["Machines"] = new() { "Name" } } },
                         new() { Key = "scores", Label = "Reference scores",
                             Description = "Published benchmark scores you have cited for each model, with the link to where they were published.",
                             Fields = { ["Reference scores"] = FieldsOf(typeof(SyncModelsReferenceScore)) } },

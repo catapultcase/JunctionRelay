@@ -102,12 +102,12 @@ namespace JunctionRelayServer.Services
         {
             const string sql = @"
                 INSERT INTO Models_Benchmarks (
-                    ModelName, ModelId, MachineId, Metric, Value,
-                    Quant, ContextTokens, Slots, KvPrecision, Mtp, Vision, Engine, WeightsGb,
+                    ModelName, ModelId, HfId, MachineId, Metric, Value,
+                    Quant, ContextTokens, Slots, KvPrecision, Mtp, Vision, Engine, EngineName, EngineVersion, WeightsGb,
                     CapturedAt, Source, Notes, ConfigJson, Scenario, Hardware, Thinking, CreatedAt
                 ) VALUES (
-                    @ModelName, @ModelId, @MachineId, @Metric, @Value,
-                    @Quant, @ContextTokens, @Slots, @KvPrecision, @Mtp, @Vision, @Engine, @WeightsGb,
+                    @ModelName, @ModelId, @HfId, @MachineId, @Metric, @Value,
+                    @Quant, @ContextTokens, @Slots, @KvPrecision, @Mtp, @Vision, @Engine, @EngineName, @EngineVersion, @WeightsGb,
                     @CapturedAt, @Source, @Notes, @ConfigJson, @Scenario, @Hardware, @Thinking, @CreatedAt
                 );
                 SELECT last_insert_rowid();";
@@ -119,7 +119,10 @@ namespace JunctionRelayServer.Services
             // shelf. Not required: an unmatched name is a legitimate row (a model
             // the user has not catalogued), it just carries the ⚠️ until
             // models_link_benchmarks attaches it.
-            if (benchmark.ModelId == null && !string.IsNullOrWhiteSpace(benchmark.ModelName))
+            if (benchmark.ModelId == null && !string.IsNullOrWhiteSpace(benchmark.HfId))
+                benchmark.ModelId = await _db.ExecuteScalarAsync<int?>(
+                    "SELECT MIN(Id) FROM Models_Catalog WHERE HfId = @HfId COLLATE NOCASE", new { benchmark.HfId });
+                        if (benchmark.ModelId == null && !string.IsNullOrWhiteSpace(benchmark.ModelName))
             {
                 benchmark.ModelId = await _db.ExecuteScalarAsync<int?>(
                     "SELECT Id FROM Models_Catalog WHERE Name = @Name COLLATE NOCASE LIMIT 1",
@@ -143,9 +146,10 @@ namespace JunctionRelayServer.Services
         // required — the caller states what made the era invalid; there is no
         // delete-everything. Returns the number of rows removed.
         public async Task<int> DeleteRangeAsync(int? modelId, int? machineId, DateTime? capturedBefore,
-                                                string? metric = null, string? modelName = null, string? quant = null)
+                                                string? metric = null, string? modelName = null, string? quant = null,
+                                                DateTime? capturedAfter = null)
         {
-            if (modelId == null && machineId == null && capturedBefore == null
+            if (modelId == null && machineId == null && capturedBefore == null && capturedAfter == null
                 && metric == null && modelName == null && quant == null)
                 return 0;
 
@@ -153,6 +157,8 @@ namespace JunctionRelayServer.Services
             if (modelId != null) where.Add("ModelId = @ModelId");
             if (machineId != null) where.Add("MachineId = @MachineId");
             if (capturedBefore != null) where.Add("CapturedAt < @CapturedBefore");
+            // A window, so ONE run between two good ones on the same box can be removed alone.
+            if (capturedAfter != null) where.Add("CapturedAt >= @CapturedAfter");
             if (metric != null) where.Add("Metric = @Metric");
             // Setup filters. A row records the setup that produced it (contract v2),
             // so a capture bug is correctable at the granularity it occurred - without
@@ -163,7 +169,7 @@ namespace JunctionRelayServer.Services
 
             var sql = "DELETE FROM Models_Benchmarks WHERE " + string.Join(" AND ", where);
             return await _db.ExecuteAsync(sql, new { ModelId = modelId, MachineId = machineId,
-                CapturedBefore = capturedBefore, Metric = metric, ModelName = modelName, Quant = quant });
+                CapturedBefore = capturedBefore, CapturedAfter = capturedAfter, Metric = metric, ModelName = modelName, Quant = quant });
         }
     }
 }

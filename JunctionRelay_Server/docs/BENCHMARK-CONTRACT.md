@@ -22,12 +22,11 @@ Local MCP). The relevant tools:
 |---|---|
 | `models_query` | Discover catalog ids, serving map, recent measurements |
 | `models_benchmarks` | The MATRIX in one call — every measured cell grouped by window and placement regime, plus refusals and untested gaps |
-| `models_set_serving` | Record what a machine serves, **with the setup that slot actually runs** |
-| `models_add_model` / `models_update_model` | Create/curate catalog entries (name, quant, **measured** sizeGb, category…) |
+| `models_serve` | Change what a machine serves — `action='serve'` loads a profile and writes its serving row **with the setup that slot actually runs**; `stage` copies the weights only; `rollback` returns to the box's last_good |
+| `models_assign_storage_folder newModel=true` / `models_update_model` | Create a catalog entry (only from a measured folder in a storage location) / curate it (quant, category…) |
 | `models_record_benchmark` | Post one measurement (see below) |
 | `models_delete_benchmarks` | Retire an **invalidated** era (filtered — combine filters; a bare modelId hits that model EVERYWHERE). `quant` and `modelName` narrow to ONE setup, so a capture bug is undone at the granularity it happened |
 | `models_link_benchmarks` | Attach rows that name a model to a catalog entry, after the fact |
-| `models_sync_catalog` | Refresh the catalog from what is actually on disk — you walk the store, it reports the difference |
 | `models_record_reference_score` / `models_delete_reference_score` | Published, cited eval figures (their own table — see below) |
 | `models_record_wont_fit` / `models_withdraw_wont_fit` | Fit verdicts (their own table — see below) |
 
@@ -49,8 +48,8 @@ mistake this contract exists to prevent:
 entry — `qwen3.8-27b`, not `qwen3.8-27b-128k-q4-mtp`. Holding that model at three
 quants is still ONE entry. Quant, context window, KV precision, slot count and MTP
 are ways of RUNNING a model: they belong to the serving map and to a benchmark's
-`configJson`. `models_add_model` rejects a name carrying a quant, window, precision
-or MTP suffix, and says so.
+`configJson`. Making a folder a model rejects a name carrying a quant, window,
+precision or MTP suffix, and says so.
 
 ⛔ **AND NOTHING MAY BORROW FROM THE CATALOG.** A catalog entry is a CHECKPOINT and
 lists every quant owned of it, so anything reading a fact off it states a fact about
@@ -59,9 +58,19 @@ tab showed the daily driver as all six quants and 131 GB when the slot runs one 
 17.9 GB; the matrix flagged Flash-Next with a red ✕ for MTP because the CHECKPOINT
 has a head its UD-IQ4_XS quant does not; and the cloud rolled seven setups into two.
 
-A slot, a measurement and a quant each state their own facts. Per-quant capability
-lives in `quantsJson` (`{"quant":"UD-Q4_K_XL","sizeGb":17.92,"mtp":true}`), read from
-the GGUF tensor table — not inferred from the checkpoint's traits.
+A slot, a measurement and a quant each state their own facts. Per-quant facts live in
+the catalog's `quantsJson` (`{"quant":"UD-Q4_K_XL","sizeGb":17.92,"mtp":true}`), and
+**nothing in it is typed**: each storage refresh detects every folder's quants from its
+files (GGUF tier tokens; safetensors `quantization_config` / MLX `quantization`;
+MTP from the tensor names in the GGUF table or the safetensors index; sizes measured)
+and derives the list, the summary and the total size from them.
+
+**A row's quant is assigned by JR** from the folder its `sourceRepo` names: one quant
+→ that one; several GGUF tiers → the tier the suite read off the loaded file. A
+safetensors quant carries its publisher unless that is the model's own org
+(`NVFP4-nvidia`, `MLX-4bit-Vontra`, DeepSeek's own `FP8`). A suite needs no copy of
+that rule; it posts `sourceRepo` and, for GGUF, the tier from the file name.
+`weightsGb` is optional: a row without it shows the catalog's size for its quant.
 
 This split is what lets a UI tell the difference between *can this model do X* (the
 catalog's traits) and *did this run do X* (the row's configJson) — the Benchmarks
@@ -123,6 +132,26 @@ llama-server, `/props?model=<id>` reports what was actually loaded:
 A name is not evidence. The reference suite once parsed the quant out of the
 launch command, that command came back empty, and **not one row in a 92-row
 ledger carried a quant** (2026-08-27).
+
+### Vocabulary: `kvPrecision` and `thinking`
+
+**`kvPrecision` is what the running engine was told, or chose — never a guess, and never a
+default mapped onto it.** The vocabulary is per engine:
+
+| Value | Meaning |
+|---|---|
+| `f16` · `q8_0` · `q4_0` | llama.cpp's `-ctk`/`-ctv`; the matrix's KV legend explains the unpacking cost |
+| `fp8` · `fp8_ds_mla` · `nvfp4_ds_mla` | vLLM's `--kv-cache-dtype`. `auto` is resolved from the engine's own log line ("Using … KV cache format"), **never read as f16** (2026-10-10) |
+| `bf16` · `fp8` | TensorFold's `--kv-dtype` — Flash-Next passes `bf16`; the GLM pair passes `fp8` via `TF_GLM_KV` |
+| `native` | the engine exposes **no KV precision choice** and uses the model's own KV layout. TensorFold's DeepSeek-V4.1 build (`tensorfold-dsv41`) takes no `--kv-dtype`: it stores the MLA latent cache the checkpoint defines. ⛔ **This is not `f16`** — do not relabel it, and do not compare it with `f16`/`q8_0` rows as though a precision had been chosen |
+
+**`thinking` describes the requests a run actually sent.** `on` = thinking enabled and the request
+carried **no effort**, so the server's own default applied; `off` = disabled; or the effort name
+(`low`, `medium`, `high`, `max`, `xhigh`) when the launch states one (`--reasoning-effort`) or the
+request sends it. A serving card's `thinking` chip is a different fact: it is what CLIENTS ask for
+per request — a coding agent at `high`, a chat client at `low` — so a card reading `high` above rows
+reading `on` is not a contradiction. The rows measured the server's default; a bench that sends an
+effort itself must post that effort, never `on`.
 
 ## Canonical metrics
 
@@ -193,6 +222,7 @@ cell here reads against a cell out there. **Depths are never averaged together.*
 |---|---|
 | `4k` `16k` `32k` `64k` `128k` `256k` | The ladder; post every rung the window allows. The UI's headline is `4k`; the matrix shows every rung as a band (prefill · tok/s), with a column picker |
 | `<depth>_xN` | N simultaneous streams at that depth (`4k_x4`); post per-stream `gen_tok_s` **and** `gen_tok_s_aggregate` |
+| `<depth>_xN`, v5 (2026-10-24) | **The sustained concurrency stage.** Drive tg1024, not tg128, and pick the depth yourself: the deepest rung where every stream fits prompt + output in the window one request gets (32K down to 4K; a 4K floor keeps legacy cells comparable). A 128-token window ends before the prefill queue drains on engines that serialize prefills, so every stream decodes alone and `gen_tok_s` reads near-solo speed under a concurrency label (measured 2026-10-24: `67 each / 30 total` - the 67 was solo). Put the overlap factor in `notes`, and say so when the streams did not overlap: summed per-stream decode time under 1.5× wall, or `gen_tok_s` above `gen_tok_s_aggregate`. JR flags that pair `⚠` (amber) rather than banding it as a speed. v4 xN cells are not comparable to v5's; `suite_version` keeps the eras apart |
 
 Rules: cold prompts only (`cache_prompt=false`, salt first); real text cut to
 the depth, the served token count in `notes`; keep the corpus frozen within a
@@ -257,14 +287,29 @@ code change to be seen at all.
 
 | | |
 |---|---|
-| **Speed** | The built-in throughput matrix: `gen_tok_s`, `prompt_tok_s`, `gen_tok_s_aggregate`, `gpu_watts_avg`, `vram_gb`, `cold_load_s`, `disk_read_mbs`. Machines are its columns, because throughput is a property of the hardware |
+| **Speed** | The built-in throughput matrix: the metrics in `SPEED_METRICS` (`junctionrelaywebui/src/pages/models/benchmarkContract.ts`, the one list; anything else is a score). Machines are its columns, because throughput is a property of the hardware. Titled by the speed suite's `suite_name` ("Speed" if it sends none) |
 | **Every other suite** | One tab per suite that posts scored rows. Rows key on the MODEL and its setup; the metric's suffix becomes the column |
 
-**Name your suite in `configJson.suite`** and the tab appears under that name.
-`LLMReasoningTest` is displayed as *Intelligence*; a suite the page has never
-heard of shows under its own name rather than vanishing. Without a `suite` the
-metric family (the text before the first `_`) is used, so a bench that never
-names itself still gets a tab.
+**Name your suite in `configJson.suite`**: it is the key every row of the suite groups on.
+Without a `suite` the metric family (the text before the first `_`) is used, so a bench that
+never names itself still gets a tab.
+
+### A suite describes itself
+
+JR keeps no list of suites: people bring their own benches to their own instance, so nothing
+a reader sees about a suite may live in JR's code. It is read from the suite's **newest** row,
+so a suite can rename or re-describe itself without rewriting history.
+
+| `configJson` field | Shown as | Default |
+|---|---|---|
+| `suite_name` | the tab and the table heading | `suite` |
+| `suite_description` | a sentence or two under the heading | nothing |
+| `suite_columns` | the columns, **in this order**; each `"key"` or `{"key", "label", "description", "unit"}` | keys from the rows, title-cased, alphabetical |
+
+A column's `label` is its heading, its `description` the heading's tooltip, and its `unit` its own
+(default: the suite's `unit`, default `%`). Only `%` columns are banded and counted in Overall;
+`s`, `count` and the like are shown plain. A reference client that sends all of this is
+`jrsuite.py` in [JunctionRelay_LLMSuiteKit](https://github.com/catapultcase/JunctionRelay_LLMSuiteKit): one file, standard library only.
 
 ⛔ **A scored metric is `<family>_<column>`** — `eval_looping` is the `looping`
 column of whatever suite posted it. Keep the family stable; it is the grouping.
@@ -310,6 +355,12 @@ a bump in one says nothing about the other.
 **v3.1 (2026-09-25) — additive.** `llb_pp512` / `llb_tg128`: `llama-bench`'s own figures at a
 rung's depth, same file and placement, posted under the depth's scenario and shown in the
 cell tooltips. The matrix shows every rung as a band with a column picker, and filters by machine.
+
+**v5 (2026-10-24) — the concurrency rung, breaking for `<depth>_xN` cells.** The scenario vocabulary
+is unchanged; how the concurrency stage is driven changed: tg1024 at the deepest rung that fits, with
+an overlap factor in the note and a warning when the streams never overlapped (`each` above `total`).
+v4's tg128-at-4K cells measured solo speed inside a 4-stream test on engines that stagger streams, so
+JR marks that pair `⚠` instead of banding it, and names the run's own depth (`32k ×4`) in the cell.
 
 **v3 (2026-09-25) — breaking for scenarios.** Scenarios are prompt depths (`4k` … `256k`,
 `<depth>_xN`); `shallow`/`deep`/`review`/`parallel_xN` no longer render. New metrics `ttft_s`

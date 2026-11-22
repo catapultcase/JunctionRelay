@@ -24,8 +24,10 @@ using JunctionRelayServer.Services;
 
 namespace JunctionRelayServer.Controllers
 {
+    // No [AllowAnonymous]: every action goes through the global AuthorizeFilter, which
+    // AuthModeAuthorizationHandler lets through in "none" mode and enforces in local/cloud.
+    // This server has a single admin account, so "authenticated" is "admin" for PUT sites.
     [ApiController]
-    [AllowAnonymous]
     public class Controller_Docs : ControllerBase
     {
         private readonly Service_Docs_Sites _docs;
@@ -89,10 +91,17 @@ namespace JunctionRelayServer.Controllers
             {
                 if (sites is null) return BadRequest("No sites supplied.");
 
-                var rejected = sites.Where(s => !Service_Docs_Sites.IsInsideARoot(s.Path)).ToList();
+                // ⛔ Full path, no '..', symlinks resolved, must land under a LAB_DOCS_ROOTS root.
+                var rejected = new List<string>();
+                foreach (var s in sites)
+                {
+                    if (s is null) { rejected.Add("(null entry)"); continue; }
+                    if (!Service_Docs_Sites.TryValidateSitePath(s.Path, out var why))
+                        rejected.Add($"{s.Path} ({why})");
+                }
                 if (rejected.Count > 0)
-                    return BadRequest($"Outside {Service_Docs_Sites.RootsVar}: " +
-                                      string.Join(", ", rejected.Select(r => r.Path)));
+                    return BadRequest($"Not a folder under {Service_Docs_Sites.RootsVar}: " +
+                                      string.Join(", ", rejected));
 
                 await _docs.SaveAsync(sites.Select(s => (s.Name, s.Path)));
                 return Ok(await _docs.SitesAsync());
@@ -127,7 +136,7 @@ namespace JunctionRelayServer.Controllers
 
                 var full = Path.GetFullPath(Path.Combine(site.Path, rel));
 
-                // ⛔ Belt and braces: the resolved path must sit under the site AND under a root.
+                // ⛔ Belt and braces: the lexical path must sit under the site AND under a root.
                 var siteRoot = site.Path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 if (!full.StartsWith(siteRoot, StringComparison.Ordinal) ||
                     !Service_Docs_Sites.IsInsideARoot(full))
@@ -137,10 +146,15 @@ namespace JunctionRelayServer.Controllers
                 if (Directory.Exists(full)) full = Path.Combine(full, "index.html");
                 if (!System.IO.File.Exists(full)) return NotFound();
 
-                if (!_mime.TryGetContentType(full, out var contentType))
+                // ⛔ Now resolve symlinks: the real file must stay under the real site folder
+                // AND under a real LAB_DOCS_ROOTS root. A link out of either is not served.
+                var resolved = Service_Docs_Sites.ResolveServableFile(site.Path, full);
+                if (resolved is null) return NotFound();
+
+                if (!_mime.TryGetContentType(resolved, out var contentType))
                     contentType = "application/octet-stream";
 
-                return PhysicalFile(full, contentType);
+                return PhysicalFile(resolved, contentType);
             }
             catch (Exception ex)
             {

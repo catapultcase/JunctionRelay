@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "es2019",
+    "lib": [ "es2019" ],
+    "module": "commonjs",
+    "strict": true,
+    "skipLibCheck": true,
+    "types": [],
+    "outDir": "build/lab-network-engine"
+  },
+  "files": [ "src/components/Lab_Network_Engine_Cli.ts" ]
+}

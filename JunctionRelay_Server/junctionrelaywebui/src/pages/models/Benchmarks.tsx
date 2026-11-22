@@ -17,7 +17,7 @@
  * along with JunctionRelay. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
     Accordion, AccordionDetails, AccordionSummary, Box, Checkbox, Chip, Collapse, FormControl, InputLabel, ListItemText, MenuItem,
     OutlinedInput, Paper, Select, Table, TableBody, TableCell, TableHead, TablePagination,
@@ -25,6 +25,10 @@ import {
     Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField
     } from "@mui/material";
     import EditIcon from "@mui/icons-material/Edit";
+import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
+import ChevronRightIcon from "@mui/icons-material/ChevronRight";
+import { type MachineGroup, machineFieldValue } from "../../components/Lab_Machine_GroupDialog";
+import type { LabMachine } from "../../components/Lab_Machines_Helpers";
     import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
     import SettingsIcon from "@mui/icons-material/Settings";
     import { useColumnVisibility, ColumnPickerPopover, type ColumnDefinition } from "@junctionrelay/styles";
@@ -37,15 +41,15 @@ import {
 import { usePageTitle } from "../../hooks/usePageTitle";
 import {
     MachineFacts, ModelsBenchmark, ModelsCatalogEntry, ModelsFitVerdict,
-    ModelsReferenceScore, fetchMachineNames, machineFactsFrom, machineLabel, machineRole, thinkingOf, tinOwnersFrom
+    ModelsReferenceScore, ModelsServingAssignment, engineText, fetchMachineNames, machinesOf, machineFactsFrom, machineLabel, machineRole, thinkingOf, tinOwnersFrom
 } from "./modelsTypes";
 import {
-    CaseFailure, PREFILL_AMBER, PREFILL_GREEN, RAG_AMBER, RAG_GREEN, casesOf, declaredColumnsOf, evalColor, failuresOf,
+    CaseFailure, casesOf, declaredColumnsOf, evalColor, failuresOf,
     prefillColor,
     VERSION_UNSET, suiteVersionOf, versionLabel, versionsIn,
     isSpeedMetric, overallRate,
-    readRefPref, refLabel, refMetricsPresent, refScoresFor, scenarioOf, scoreColumnOf, depthOf, concurrencyOf, RUNGS,
-    sortTiers, speedColor, suiteDisplayFrom, suiteLabel, suiteOf, tierLabel, usePersistedTableState,
+    readRefPref, REF_DEFAULT, refLabel, refMetricsPresent, refScoresFor, scenarioOf, scoreColumnOf, depthOf, concurrencyOf, RUNGS,
+    sortColumns, speedColor, suiteDisplayFrom, suiteMetaFrom, columnOf, useBands, Bands, suiteOf, usePersistedTableState,
     widestRefMetric, writeRefPref
 } from "./benchmarkContract";
 
@@ -59,7 +63,7 @@ import {
 //   - CONTEXT WINDOW is still the top-level grouping, and inside a section
 //     the two weight-placement regimes are separate row bands (all-in-VRAM
 //     vs experts spilled to system RAM) - never blended.
-//   - Cells are pure numbers: tok/s (banded), prefill, the 4-stream pair
+//   - Cells are pure numbers: tok/s (banded), prefill, the concurrency pair
 //     (each / total, QUEUES tag on 1-slot totals), watts. All the config
 //     vocabulary lives in the row's identity line; downgrades read red.
 //   - An absence is typed per cell: "untested" (could run it, nobody
@@ -90,7 +94,9 @@ interface Cfg {
     ot?: string | null;
     // The runtime build that produced the number - two builds serve the same
     // model at different speeds, and a different runtime is not comparable.
+    // engine is what the row shows (engineText); engineBuild the full string, for the tooltip.
     engine: string | null;
+    engineBuild: string | null;
     // The quant of the FILE this run loaded. The catalog holds MODELS, not
     // configurations, so it cannot say which quant a given row used - the
     // measurement has to carry it (captured; older rows fall
@@ -110,7 +116,7 @@ const otOf = (v: unknown[]): string => v.map(x => String(x).replace(/^"+|"+$/g, 
 // hid tested setups behind their neighbours and made the matrix read as random.
 const tuningKeyOf = (c: Cfg): string => `${c.tensorSplit ?? ""}|${c.ubatch ?? ""}|${c.ot ?? ""}`;
 const parseCfg = (json: string | null, name: string): Cfg => {
-    const out: Cfg = { ctxK: 0, slots: 4, mtp: false, vision: undefined, kv: null, offload: null, quant: null, weightsGb: null, engine: null };
+    const out: Cfg = { ctxK: 0, slots: 4, mtp: false, vision: undefined, kv: null, offload: null, quant: null, weightsGb: null, engine: null, engineBuild: null };
     try {
         const c = JSON.parse(json ?? "{}") as Record<string, unknown>;
         if (c.ctx) out.ctxK = Math.round(Number(c.ctx) / 1024);
@@ -153,7 +159,8 @@ const cfgOfBenchmark = (b: ModelsBenchmark): Cfg => {
         mtp: b.mtp === true,
         vision: b.vision ?? undefined,
         kv: b.kvPrecision,
-        engine: b.engine,
+        engine: engineText(b),
+        engineBuild: b.engine,
         offload: null,
         quant: b.quant,
         weightsGb: b.weightsGb
@@ -187,9 +194,13 @@ interface MeasCell {
     rung: Record<number, RungSamples>;
     watts: number[]; watts4: number[];
     each: number[]; total: number[]; vram: number[];
-    // N of the run's `4k_xN` streams, newest first beside `each`. The suite runs
+    // N of the run's `<depth>_xN` streams, newest first beside `each`. The suite runs
     // as many streams as it was told, not always four (a 1-slot entry is run at 1).
     streams: number[];
+    // The DEPTH of the same run (K tokens), newest first. v5 runs the concurrency
+    // stage at the deepest rung the window fits, so a cell must say 32k or 4k
+    // itself; the header cannot promise a depth the run did not use.
+    depths: number[];
     // Sustained disk read during generation. Non-trivial values mean the run
     // was PAGING - a regime an order of magnitude below RAM-resident.
     disk: number[];
@@ -210,12 +221,16 @@ interface Meas {
     watts: number | null;
     each: number | null; total: number | null; vram: number | null;
     streams: number | null;
+    // Depth of the same concurrency run, K tokens (null when the run predates the
+    // depth capture - the v4 era always ran 4k).
+    depth: number | null;
     // Every disk sample for this cell, kept as a list: the band needs the
     // median, and a single spike must not reclassify a resident run as paging.
     disk: number[];
     shared: number[];
     tuning: string; otherTunings: number;
     n: number; genMin: number; genMax: number;
+    at: string;                        // the newest capture in the cell: 'latest' when columns fold
 }
 // One matrix row: an exact setup. The identity facts render in the label
 // column; a null kv means the engine default (f16) and is folded into it -
@@ -223,6 +238,7 @@ interface Meas {
 interface RowDef {
     key: string; label: string; modelId: number | null; sizeGb: number | null; ctxK: number;
     engine: string | null;
+    engineBuild: string | null;
     thinking: string | null;           // on / off / effort level, from the newest run of this setup
     spilled: boolean; kv: string; slots: number; mtp: boolean;
     vision: boolean | undefined; quant: string | null;
@@ -273,30 +289,13 @@ const displayModel = (label: string): string => label;
 type Regime = "vram" | "ram" | "ssd" | "paged";
 const PAGING_SHARED_GB = 0.8;
 
-// A build id is not a name. "b10639-2a36554fc" tells a reader nothing about
-// WHICH RUNTIME produced the number, and that is the part that matters - a
-// llama.cpp figure and a vLLM/TensorRT figure are not comparable at all, which
-// is exactly what NVFP4 will introduce. Name the runtime,
-// keep the build, and leave the commit hash for the tooltip.
-const engineLabel = (e: string | null, quant?: string | null): string => {
-    // The FORMAT rides along when it is not ordinary GGUF. An NVFP4 run is a
-    // different serving stack - Blackwell-only, and on the safetensors path a
-    // different runtime entirely - so a reader must see that before comparing
-    // its number to a GGUF row.
-    const fmt = quant && /NVFP4/i.test(quant) ? " · NVFP4"
-        : quant && /safetensors/i.test(quant) ? " · safetensors" : "";
-    if (!e) return fmt ? fmt.replace(" · ", "") : "";
-    const llama = /^b(\d+)/.exec(e.trim());
-    // Just the build id - every row here is llama.cpp unless the format says
-    // otherwise, the build id is already unique, and the runtime name was the
-    // width that ellipsised the MoE rows.
-    if (llama) return `b${llama[1]}${fmt}`;
-    const vllm = /^vllm[\s-]*v?([\d.]+)/i.exec(e.trim());
-    if (vllm) return `vLLM ${vllm[1]}${fmt}`;
-    const trt = /tensorrt[\s-]*v?([\d.]*)/i.exec(e.trim());
-    if (trt) return `TensorRT-LLM ${trt[1]}${fmt}`.trim();
-    // Unknown runtime: show it verbatim rather than inventing a name.
-    return e.length > 24 ? e.slice(0, 23) + "…" : e;
+// The engine as the row states it (engineText: name + version, or the full string) with the
+// FORMAT alongside when it is not ordinary GGUF: an NVFP4 run is a different serving stack and
+// a reader must see that before comparing its number to a GGUF row.
+const engineLabel = (shown: string | null, quant?: string | null): string => {
+    const fmt = quant && /NVFP4/i.test(quant) ? "NVFP4"
+        : quant && /safetensors/i.test(quant) ? "safetensors" : "";
+    return [shown, fmt].filter(Boolean).join(" · ");
 };
 const median = (xs: number[]): number => {
     const a = [...xs].sort((x, y) => x - y);
@@ -385,14 +384,19 @@ const ModelsBenchmarks = () => {
     const [refScoreRows, setRefScoreRows] = useState<ModelsReferenceScore[]>([]);
     const [verdicts, setVerdicts] = useState<ModelsFitVerdict[]>([]);
     const [machines, setMachines] = useState<Map<number, string>>(new Map());
+    // Which models an ACTIVE serving row points at, and where: the gold star beside a
+    // model's name says "this is what a box serves today", not "someone benchmarked it".
+    const [servedBy, setServedBy] = useState<Map<number, string[]>>(new Map());
     // Each machine's standing verdict (Lab machine Sentiment), keyed by name.
     const [sentiments, setSentiments] = useState<Map<string, string>>(new Map());
     const [machineIds, setMachineIds] = useState<Map<string, number>>(new Map());
     const [sentEdit, setSentEdit] = useState<{ mach: string; text: string } | null>(null);
     const [sentSaving, setSentSaving] = useState(false);
-    const sentimentPlaced = useRef(false);
     const [machineFacts, setMachineFacts] = useState<Map<string, MachineFacts>>(new Map());
     const [tinOwners, setTinOwners] = useState<{ name: string; text: string }[]>([]);   // tin -> Lab machine, for pair labels
+    // Every input a machine label is built from has arrived. load() awaits between its setters,
+    // so the page renders half-loaded first ("#24 (…)" labels); saved picks are judged only after.
+    const [labelsReady, setLabelsReady] = useState(false);
     const [error, setError] = useState<string | null>(null);
     // Which question the page is answering: how FAST, or how well it THINKS.
     // Persisted like every other table preference here - a reload should not
@@ -410,6 +414,53 @@ const ModelsBenchmarks = () => {
     // Per-column filters, homelab-style: each identity column's funnel picks
     // from the values actually in that column. Global across sections.
     const [filters, setFilters] = usePersistedTableState<ColumnFilters>(STORAGE_KEY_BENCH_FILTERS, {});
+    const [bands, saveBands] = useBands();
+    const [machOrder, setMachOrder] = usePersistedTableState<string[]>("models_bench_machine_order", []);
+    // ONE SET OF ID COLUMNS FOR EVERY CONTEXT TABLE: each table auto-fits on its own, so after each
+    // render the Model and ID columns take their widest cell across all tables and every table gets
+    // those widths - the values fit and the machine blocks still line up down the page.
+    useLayoutEffect(() => {
+        const tables = [...document.querySelectorAll<HTMLTableElement>("table.bench-matrix")];
+        if (!tables.length) return;
+        const n = 1 + (tables[0].querySelector("colgroup")?.getAttribute("data-idcols") ? Number(tables[0].querySelector("colgroup")!.getAttribute("data-idcols")) : 0);
+        const cols = tables.map(tb => [...tb.querySelectorAll("colgroup col")].slice(0, n) as HTMLTableColElement[]);
+        cols.flat().forEach(c => { c.style.width = ""; });
+        const w = new Array(n).fill(0);
+        tables.forEach(tb => tb.querySelectorAll("tr").forEach(tr => {
+            let i = 0;
+            for (const cell of Array.from(tr.children) as HTMLTableCellElement[]) {
+                const span = cell.colSpan || 1;
+                if (span === 1 && i < n) w[i] = Math.max(w[i], cell.getBoundingClientRect().width);
+                i += span;
+                if (i >= n) break;
+            }
+        }));
+        cols.forEach(cs => cs.forEach((c, i) => { c.style.width = `${Math.ceil(w[i])}px`; }));
+    });
+    // SENTIMENT sits above every section yet over its own machine's numbers: size its spacer and
+    // blocks from the first table's machine headers, and mirror that table's horizontal scroll.
+    useLayoutEffect(() => {
+        const strip = document.querySelector<HTMLElement>("[data-sent-strip]");
+        const table = document.querySelector<HTMLTableElement>("table.bench-matrix");
+        if (!strip || !table) return;
+        const scroller = table.parentElement;
+        if (!scroller) return;
+        // In the table's own coordinates (scroll-invariant), shifted by where the strip starts.
+        const t0 = table.getBoundingClientRect().left;
+        const shift = scroller.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+        const ths = [...table.querySelectorAll<HTMLElement>("th[data-mach]")];
+        const spacer = strip.querySelector<HTMLElement>("[data-sent-spacer]");
+        if (spacer && ths[0]) spacer.style.width = `${Math.max(0, ths[0].getBoundingClientRect().left - t0 + shift)}px`;
+        for (const th of ths) {
+            const block = strip.querySelector<HTMLElement>(`[data-sent-mach="${CSS.escape(th.dataset.mach ?? "")}"]`);
+            if (block) block.style.width = `${th.getBoundingClientRect().width}px`;
+        }
+        const sync = () => { strip.scrollLeft = scroller.scrollLeft; };
+        sync();
+        scroller.addEventListener("scroll", sync);
+        return () => scroller.removeEventListener("scroll", sync);
+    });
+    const [bandEdit, setBandEdit] = useState<Bands | null>(null);
     // The explainer folds away once read - default collapsed.
     const [explainerOpen, setExplainerOpen] = useState(false);
     // Connect-your-suite cards: at most one open at a time.
@@ -428,9 +479,15 @@ const ModelsBenchmarks = () => {
     const [connectExpanded, setConnectExpanded] = expState("models_bench_connect_expanded", false);
     const [matrixExpanded, setMatrixExpanded] = expState("models_bench_matrix_expanded", true);
     const [runsExpanded, setRunsExpanded] = expState("models_bench_runs_expanded", true);
+    const [sentimentOpen, setSentimentOpen] = expState("models_bench_sentiment_expanded", true);
     // Latest = the newest suite's numbers; Median = across every clean run
     // of that exact setup. Either way n and min-max ride the tok/s tooltip.
     const [agg, setAgg] = useState<"latest" | "median">("latest");
+    // COLUMNS BY: each machine (default), or each MATRIX GROUP - a Lab machine group set to apply to the
+    // matrix ('2 Sparks' catching every pair head) folds its machines' columns into one, named after it.
+    const [colsBy, setColsBy] = usePersistedTableState<"machine" | "group">("models_bench_cols_by", "machine");
+    const [matrixGroups, setMatrixGroups] = useState<MachineGroup[]>([]);
+    const [labMachineRecs, setLabMachineRecs] = useState<LabMachine[]>([]);
     // ⛔ ONE VERSION AT A TIME. Rows from two versions of a suite are two
     // different measurements; blending them hides the change that caused the
     // difference. null = the newest version present, which is what you want
@@ -456,13 +513,15 @@ const ModelsBenchmarks = () => {
 
     const load = useCallback(async () => {
         try {
-            const [catalogRes, benchRes, scoresRes, verdictsRes, componentsRes, machineMap] = await Promise.all([
+            const [catalogRes, benchRes, scoresRes, verdictsRes, componentsRes, machineMap, servingRes, targetsRes] = await Promise.all([
                 fetch("/api/models/catalog"),
                 fetch("/api/models/benchmarks/recent?limit=20000"),
                 fetch("/api/models/reference-scores"),
                 fetch("/api/models/fit-verdicts"),
                 fetch("/api/lab/components"),
-                fetchMachineNames()
+                fetchMachineNames(),
+                fetch("/api/models/serving"),
+                fetch("/api/models/serving-control/targets")
             ]);
             if (!catalogRes.ok) throw new Error(await catalogRes.text());
             if (!benchRes.ok) throw new Error(await benchRes.text());
@@ -480,12 +539,52 @@ const ModelsBenchmarks = () => {
                 setTinOwners(tinOwnersFrom(comps));
             }
             setMachines(machineMap);
+            // Served models wear a gold star. A serving row is the fact; a benchmark row is history.
+            // ⛔ The star follows the CONTROL, not just any active row: a machine legitimately holds
+            // several active rows (presets, on-demand extras), and only the row carrying an enabled
+            // target's alias is what that box serves TODAY. Starring every active row would mark
+            // models that are merely planned.
+            if (servingRes.ok) {
+                const rows: ModelsServingAssignment[] = await servingRes.json();
+                const aliases = new Set<string>();
+                const byMachineTarget = new Map<number, string>();
+                if (targetsRes.ok) {
+                    const list: { target: { alias: string; enabled: boolean; displayName: string | null; machineId: number | null; inActiveProfile?: boolean } }[] = await targetsRes.json();
+                    for (const { target } of list) {
+                        if (!target.enabled || !target.alias || target.inActiveProfile === false) continue;
+                        aliases.add(target.alias.toLowerCase());
+                        if (target.machineId != null) byMachineTarget.set(target.machineId, target.displayName ?? target.alias);
+                    }
+                }
+                const m = new Map<number, string[]>();
+                for (const r of rows) {
+                    if (r.status !== "active" || r.modelId == null) continue;
+                    if (!r.alias || !aliases.has(r.alias.toLowerCase())) continue;
+                    // The box, as the control names it: a pair reads "Sparks C+D", not its head.
+                    const box = r.machineId != null
+                        ? byMachineTarget.get(r.machineId) ?? machineMap.get(r.machineId) ?? null
+                        : null;
+                    m.set(r.modelId, [...(m.get(r.modelId) ?? []), box ?? "on demand"]);
+                }
+                setServedBy(m);
+            }
+            setLabelsReady(true);
             try {
                 const mr = await fetch("/api/lab/machines");
                 if (mr.ok) {
                     const all: { id: number; name: string; sentiment?: string | null }[] = await mr.json();
                     setSentiments(new Map(all.filter(m => m.sentiment).map(m => [m.name, m.sentiment!])));
                     setMachineIds(new Map(all.map(m => [m.name, m.id])));
+                    setLabMachineRecs(all as unknown as LabMachine[]);
+                }
+                const gr = await fetch("/api/lab/machine-groups");
+                if (gr.ok) {
+                    const rows: { id: number; name: string; field: string; rolesJson: string; appliesTo?: string }[] = await gr.json();
+                    setMatrixGroups(rows.filter(g => g.appliesTo === "matrix" || g.appliesTo === "both").map(g => {
+                        let values: string[] = [];
+                        try { values = (JSON.parse(g.rolesJson || "[]") as unknown[]).filter((v): v is string => typeof v === "string"); } catch { /* none */ }
+                        return { id: g.id, name: g.name, field: g.field || "role", values, appliesTo: g.appliesTo as MachineGroup["appliesTo"] };
+                    }));
                 }
             } catch { /* garnish - the matrix stands without it */ }
             setError(null);
@@ -524,6 +623,16 @@ const ModelsBenchmarks = () => {
         ? version : (speedVersions[0] ?? null);
 
     const model = useMemo(() => {
+        // GB when the run did not measure it: the catalog's size for that model's quant. The catalog's
+        // quant list is derived from the archive folders at each storage refresh, so this is a measured
+        // size too - read at display time, never written into the row.
+        const catalogGb = (modelId: number | null, quant: string | null): number | null => {
+            if (modelId == null || !quant) return null;
+            try {
+                const qs = JSON.parse(byId.get(modelId)?.quantsJson ?? "[]") as { quant: string; sizeGb?: number }[];
+                return qs.find(q => q.quant.toLowerCase() === quant.toLowerCase())?.sizeGb ?? null;
+            } catch { return null; }
+        };
         // Every benchmark row lands in the cell of ITS OWN config's setup
         // row - the row key comes from the measurement's configJson, so a
         // config change on the same llama-swap id starts a new row instead
@@ -541,6 +650,8 @@ const ModelsBenchmarks = () => {
         // Fit verdicts (their own table): this exact setup cannot serve on
         // that machine. The reason beats the computed-inventory guess.
         const wontFit = new Map<string, string>();            // "machine|rowKey" -> reason
+        const labelMachine = new Map<string, string>();       // column label -> Lab machine name (a pair's head)
+        const labelMachines = new Map<string, string[]>();    // column label -> every Lab machine behind it
         for (const v of verdicts) {
             // ⛔ ONE ERA HERE TOO. A verdict carries suite_version like a row; shown
             // beside a newer era it claimed "won't fit" for placements the same
@@ -569,7 +680,11 @@ const ModelsBenchmarks = () => {
             // The row's OWN name. Not the catalog's - a benchmark may name a
             // model that is not catalogued at all, and it still belongs here.
             const modelName = b.modelName;
-            const mach = machineLabel(machines, b, tinOwners);   // "Node A (Acer Veriton GN100)"; a pair's rows read "Nodes A+B (… + …)"
+            const mach = machineLabel(machines, b, tinOwners);   // "Spark A (Acer Veriton GN100)"; a pair's rows read "Sparks A+B (… + …)"
+            // The Lab machine the column's rows were posted on (a pair's head): sentiment,
+            // ids and inventory key on it, never on the label.
+            if (b.machineId != null && machines.has(b.machineId)) labelMachine.set(mach, machines.get(b.machineId)!);
+            if (!labelMachines.has(mach)) labelMachines.set(mach, machinesOf(machines, b, tinOwners));
             const cfg = cfgOfBenchmark(b);
             // Row identity: exact setup. kv null folds into the f16 engine
             // default; vision undefined (pre-capture) folds into "has it"
@@ -600,7 +715,7 @@ const ModelsBenchmarks = () => {
             const tuningText = [cfg.tensorSplit ? `split ${cfg.tensorSplit}` : "", cfg.ubatch ? `ub ${cfg.ubatch}` : ""].filter(Boolean).join(" · ");
             // Rows arrive newest-first, so the first row seen for a cell is its newest.
             const cell = cells.get(cellKey)
-                ?? cells.set(cellKey, { rung: {}, watts: [], watts4: [], each: [], total: [], vram: [], streams: [], disk: [], shared: [], tuning: tuningText, newestAt: b.capturedAt, otherTunings: 0 }).get(cellKey)!;
+                ?? cells.set(cellKey, { rung: {}, watts: [], watts4: [], each: [], total: [], vram: [], streams: [], depths: [], disk: [], shared: [], tuning: tuningText, newestAt: b.capturedAt, otherTunings: 0 }).get(cellKey)!;
                 const scen = scenarioOf(b);
                 const depth = depthOf(scen);
                 const rungOf = (k: number) => cell.rung[k] ?? (cell.rung[k] = { pp: [], gen: [], ttft: [], lpp: [], ltg: [], failed: [] });
@@ -636,8 +751,9 @@ const ModelsBenchmarks = () => {
                     visionSupported: traits.includes("vision"),
                     label: modelName,
                     engine: cfg.engine,
+                    engineBuild: cfg.engineBuild,
                     thinking: thinkingOf(b),
-                    sizeGb: cfg.weightsGb,
+                    sizeGb: cfg.weightsGb ?? catalogGb(b.modelId, cfg.quant),
                     ctxK: cfg.ctxK, spilled: cfg.offload !== null,
                     kv, slots: cfg.slots, mtp: cfg.mtp, vision: cfg.vision,
                     quant: cfg.quant,
@@ -655,7 +771,7 @@ const ModelsBenchmarks = () => {
             // Watts: the 32K rung, the 4K rung when a window stops short of it.
             else if (b.metric === "gpu_watts_avg" && depth === RUNGS.mid) cell.watts.push(b.value);
             else if (b.metric === "gpu_watts_avg" && depth === RUNGS.short) cell.watts4.push(b.value);
-            else if (b.metric === "gen_tok_s" && concurrencyOf(scen)) { cell.each.push(b.value); cell.streams.push(concurrencyOf(scen)!.n); }
+            else if (b.metric === "gen_tok_s" && concurrencyOf(scen)) { cell.each.push(b.value); cell.streams.push(concurrencyOf(scen)!.n); cell.depths.push(concurrencyOf(scen)!.depthK); }
             else if (b.metric === "gen_tok_s_aggregate") cell.total.push(b.value);
             else if (b.metric === "vram_gb") cell.vram.push(b.value);
             else if (b.metric === "disk_read_mbs" && depth != null) cell.disk.push(b.value);
@@ -682,7 +798,7 @@ const ModelsBenchmarks = () => {
             rowDefs.set(rowKey, {
                 key: rowKey, modelId: v.modelId, label: modelName,
                 mtpSupported: traits.includes("mtp"), visionSupported: traits.includes("vision"),
-                engine: null, thinking: null, sizeGb: cfg.weightsGb, ctxK: cfg.ctxK, spilled: cfg.offload !== null,
+                engine: null, engineBuild: null, thinking: null, sizeGb: cfg.weightsGb ?? catalogGb(v.modelId, cfg.quant), ctxK: cfg.ctxK, spilled: cfg.offload !== null,
                 kv, slots: cfg.slots, mtp: cfg.mtp, vision: cfg.vision, quant: cfg.quant,
                 offload: cfg.offload, tensorSplit: cfg.tensorSplit ?? null, ubatch: cfg.ubatch ?? null, ot: cfg.ot ?? null,
             });
@@ -705,8 +821,9 @@ const ModelsBenchmarks = () => {
             meas.set(cellKey, {
                 gen: resolve(face)!, rung, watts: resolve(c.watts) ?? resolve(c.watts4),
                 each: resolve(c.each), total: resolve(c.total), vram: resolve(c.vram), streams: c.streams[0] ?? null,
+                depth: c.depths[0] ?? null,
                 disk: c.disk, shared: c.shared, tuning: c.tuning, otherTunings: c.otherTunings,
-                n: face.length, genMin: Math.min(...face), genMax: Math.max(...face),
+                n: face.length, genMin: Math.min(...face), genMax: Math.max(...face), at: c.newestAt,
             });
         }
         // Machines: FASTEST first - the box with the highest 4K tok/s leads
@@ -717,8 +834,41 @@ const ModelsBenchmarks = () => {
         const machineNames = [...new Set([...meas.keys()].map(k => k.split("|")[0]))]
             .sort((a, b) => bestGen(b) - bestGen(a) || a.localeCompare(b));
         const ctxKs = [...new Set([...rowDefs.values()].map(r => r.ctxK))].sort((a, b) => a - b);
-        return { meas, rowDefs, machineNames, ctxKs, wontFit };
+        return { meas, rowDefs, machineNames, ctxKs, wontFit, labelMachine, labelMachines };
     }, [benchmarks, verdicts, byId, machines, tinOwners, agg, speedShown]);
+
+    // The matrix VIEW: the model as measured, or its columns folded by matrix group. A column folds into the
+    // first matrix group catching its head machine; a setup measured under several folded columns shows the
+    // NEWEST run, and foldFrom names the column it came from (shown on hover). Unmatched columns stay as they are.
+    const vm = useMemo(() => {
+        if (colsBy !== "group" || !matrixGroups.length) return { ...model, foldFrom: new Map<string, string>(), colOf: new Map<string, string>(), members: new Map(model.machineNames.map(l => [l, [l]] as [string, string[]])) };
+        const groupOf = (label: string): string => {
+            const head = model.labelMachine.get(label) ?? machineRole(label);
+            const rec = labMachineRecs.find(m => m.name === head);
+            return (rec && matrixGroups.find(g => g.values.includes(machineFieldValue(rec, g.field)))?.name) ?? label;
+        };
+        const meas = new Map<string, Meas>(), wontFit = new Map<string, string>(), foldFrom = new Map<string, string>();
+        const labelMachine = new Map<string, string>(), labelMachines = new Map<string, string[]>();
+        const names: string[] = [];
+        for (const label of model.machineNames) {
+            const g = groupOf(label);
+            if (!names.includes(g)) names.push(g);
+            if (!labelMachine.has(g)) labelMachine.set(g, model.labelMachine.get(label) ?? machineRole(label));
+            labelMachines.set(g, [...new Set([...(labelMachines.get(g) ?? []), ...(model.labelMachines.get(label) ?? [])])]);
+        }
+        for (const [k, m] of model.meas) {
+            const i = k.indexOf("|"), label = k.slice(0, i), nk = `${groupOf(label)}${k.slice(i)}`;
+            const prev = meas.get(nk);
+            if (!prev || m.at > prev.at) { meas.set(nk, m); foldFrom.set(nk, label); }
+        }
+        for (const [k, why] of model.wontFit) {
+            const i = k.indexOf("|"), nk = `${groupOf(k.slice(0, i))}${k.slice(i)}`;
+            if (!wontFit.has(nk) && !meas.has(nk)) wontFit.set(nk, why);
+        }
+        const colOf = new Map(model.machineNames.map(l => [l, groupOf(l)] as [string, string]));
+        const members = new Map(names.map(g => [g, model.machineNames.filter(l => colOf.get(l) === g)] as [string, string[]]));
+        return { ...model, meas, wontFit, machineNames: names, labelMachine, labelMachines, foldFrom, colOf, members };
+    }, [model, colsBy, matrixGroups, labMachineRecs]);
 
     // ONE reference benchmark for the whole page (see benchmarkContract).
     // Default: the one covering the most models here; the reader can switch,
@@ -754,7 +904,9 @@ const ModelsBenchmarks = () => {
             bySuite.get(su)!.push(b);
         }
         const scored = new Map<string, Set<string>>();
+        const names = new Map<string, string>();
         for (const [su, rows] of bySuite) {
+            names.set(su, suiteMetaFrom(su, rows).name);
             // Resolve this suite's shown version exactly as `intel` does.
             const vs = versionsIn(rows);
             const shown = version !== null && vs.includes(version) ? version : (vs[0] ?? null);
@@ -763,14 +915,20 @@ const ModelsBenchmarks = () => {
                 if (suiteVersionOf(b.configJson) !== shown) continue;
                 // Same row identity the scored table groups on: the WEIGHTS and
                 // their setup, not the machine.
-                keys.add(`${b.modelName}|${b.quant ?? ""}|${b.contextTokens ?? ""}`);
+                keys.add(`${b.modelName}|${b.quant ?? ""}|${b.contextTokens ?? ""}|${b.kvPrecision ?? ""}|${thinkingOf(b) ?? ""}`);
             }
             scored.set(su, keys);
         }
         const out: { key: string; label: string; count: number }[] = [];
-        if (speedRows > 0) out.push({ key: "speed", label: suiteLabel("LLMSpeedTest"), count: model.rowDefs.size });
-        for (const su of [...scored.keys()].sort((a, b) => suiteLabel(a).localeCompare(suiteLabel(b))))
-            out.push({ key: su, label: suiteLabel(su), count: scored.get(su)!.size });
+        // Speed is JR's own throughput contract, not a submitter's suite, so "Speed" is
+        // only its fallback; a speed suite that sends suite_name is shown by it.
+        if (speedRows > 0) {
+            const sp = benchmarks.filter(b => isSpeedMetric(b.metric));
+            const spMeta = suiteMetaFrom("", sp);
+            out.push({ key: "speed", label: spMeta.name || "Speed", count: model.rowDefs.size });
+        }
+        for (const su of [...scored.keys()].sort((a, b) => names.get(a)!.localeCompare(names.get(b)!)))
+            out.push({ key: su, label: names.get(su)!, count: scored.get(su)!.size });
         return out;
     }, [benchmarks, model, version]);
 
@@ -808,6 +966,7 @@ const ModelsBenchmarks = () => {
         // How this suite asked to be drawn, and in what unit. Read from its
         // NEWEST row so a suite can change its mind without rewriting history.
         const { display, unit } = suiteDisplayFrom(rows);
+        const meta = suiteMetaFrom(activeSuite ?? "", rows);
         const med = (xs: number[]): number => {
             const a = [...xs].sort((x, y) => x - y), m = a.length >> 1;
             return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
@@ -815,11 +974,19 @@ const ModelsBenchmarks = () => {
         // One submission's rows land together; a later run is a separate batch.
         const RUN_GAP_MS = 5 * 60 * 1000;
         const CLOUD = "";                                   // no machine: a hosted model
+        // ⛔ No machine is NOT proof of a hosted model: a local run can simply predate its suite
+        // recording the box (2026-10-11, two Open WebUI runs read "cloud API"). Hosted only when
+        // the row says so (configJson.provider / hosted_model); otherwise say what is true.
+        const NOBOX = "machine not recorded";
+        const hosted = (cj: string | null): boolean => {
+            try { const c = JSON.parse(cj ?? "{}"); return !!(c.provider || c.hosted_model); } catch { return false; }
+        };
         type Sample = { id: number; value: number; cases: number | null; at: string; tier: string; mach: string; fails: CaseFailure[] };
         type Cell = { value: number; cases: number | null; at: string; n: number; min: number; max: number };
         type Run = { at: string; mach: string; ids: number[]; cells: Map<string, number>; fails: Map<string, CaseFailure[]> };
         type IRow = {
             key: string; modelName: string; quant: string | null; ctxK: number | null;
+            kv: string | null; thinking: string | null; engine: string | null;
             machine: string | null; samples: Sample[]; at: string;
         };
         const byKey = new Map<string, IRow>();
@@ -833,15 +1000,20 @@ const ModelsBenchmarks = () => {
             // errored out entirely reads "— untested" instead of disappearing.
             for (const c of declaredColumnsOf(b.configJson)) tiers.add(c);
             // The setup is part of the identity - a Q4 and a Q5 of one model are
-            // two different things to reason with, as they are to measure.
-            const key = [b.modelName, b.quant ?? "", b.contextTokens ?? ""].join("|");
-            const mach = b.machineId != null ? (machineLabel(machines, b, tinOwners) || CLOUD) : CLOUD;
+            // two different things to reason with, as they are to measure. So are its
+            // KV precision (fp8 is measurably lossy) and the thinking it answered under
+            // (2026-10-10: the same weights at Low and at On are two rows, as on Speed).
+            const key = [b.modelName, b.quant ?? "", b.contextTokens ?? "", b.kvPrecision ?? "", thinkingOf(b) ?? ""].join("|");
+            const mach = b.machineId != null ? (machineLabel(machines, b, tinOwners) || NOBOX)
+                : (hosted(b.configJson) ? CLOUD : NOBOX);
             machSet.add(mach);
             let r = byKey.get(key);
             if (!r) {
                 r = {
                     key, modelName: b.modelName, quant: b.quant ?? null,
                     ctxK: b.contextTokens ? Math.round(b.contextTokens / 1024) : null,
+                    kv: b.kvPrecision ?? null, thinking: thinkingOf(b),
+                    engine: b.engineName ? `${b.engineName}${b.engineVersion ? ` ${b.engineVersion}` : ""}` : null,
                     machine: mach || null, samples: [], at: b.capturedAt,
                 };
                 byKey.set(key, r);
@@ -912,8 +1084,10 @@ const ModelsBenchmarks = () => {
                 prevT = t;
             }
 
+            // Overall is a PASS RATE: only "%" columns count; seconds and counts are not scores.
             const overallOf = (c: Map<string, Cell>) =>
-                overallRate([...c.values()].map(x => ({ value: x.value, cases: x.cases })));
+                overallRate([...c.entries()].filter(([k]) => (columnOf(meta, k).unit ?? unit) === "%")
+                    .map(([, x]) => ({ value: x.value, cases: x.cases })));
 
             return {
                 ...r, cells, byMachine, runs,
@@ -941,8 +1115,8 @@ const ModelsBenchmarks = () => {
             return (intelSort.desc ? vb - va : va - vb)
                 || a.modelName.localeCompare(b.modelName);
         });
-        return { rows: list, tiers: sortTiers([...tiers]), machines: machList,
-                 display, unit, versions, shown };
+        return { rows: list, tiers: sortColumns([...tiers], meta), machines: machList,
+                 display, unit, versions, shown, meta };
     }, [benchmarks, machines, activeSuite, agg, version, intelSort]);
 
     const refOptions = useMemo(() => refMetricsPresent(refScoreRows), [refScoreRows]);
@@ -960,7 +1134,7 @@ const ModelsBenchmarks = () => {
         const ids = new Set([...model.rowDefs.values()]
             .map(r => r.modelId)
             .filter((id): id is number => id != null));
-        const auto = widestRefMetric(refScoreRows, ids);
+        const auto = refOptions.includes(REF_DEFAULT) ? REF_DEFAULT : widestRefMetric(refScoreRows, ids);
         if (auto) setRefMetric(auto);
     }, [refScoreRows, model, refMetric, refOptions]);
     const refScores = useMemo(
@@ -973,8 +1147,8 @@ const ModelsBenchmarks = () => {
     // A sortable header for the scored table. Clicking a column sorts by it;
     // clicking it again reverses. The choice is persisted, like every other
     // table preference on this page.
-    const sortHead = (col: string, label: string, align: "left" | "right" = "right") => (
-        <TableCell key={col} align={align}
+    const sortHead = (col: string, label: string, align: "left" | "right" = "right", hint: string | null = null) => (
+        <TableCell key={col} align={align} title={hint ?? undefined}
             onClick={() => setIntelSort({ col, desc: intelSort.col === col ? !intelSort.desc : true })}
             sx={{
                 fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", whiteSpace: "nowrap",
@@ -991,20 +1165,22 @@ const ModelsBenchmarks = () => {
     // reporting something else gets its number and its unit and no colour: 90
     // of an unknown unit is not "good", and colouring it would assert a verdict
     // the submitter never made.
-    const scoreCell = (c?: { value: number; cases: number | null; at: string; n: number; min: number; max: number }) => {
+    const unitOf_ = (t: string) => columnOf(intel.meta, t).unit ?? intel.unit;
+    const fmtVal = (v: number, u: string) => u === "%" ? `${v.toFixed(1)}%` : `${v.toFixed(u === "count" ? 0 : 1)}${u === "count" ? "" : ` ${u}`}`;
+    const scoreCell = (t: string, c?: { value: number; cases: number | null; at: string; n: number; min: number; max: number }) => {
         if (!c) return (
             <Tooltip arrow title="Declared by the suite, but not run for this model">
                 <Box component="span" sx={{ color: "text.disabled", cursor: "help" }}>— untested</Box>
             </Tooltip>
         );
-        const pct = intel.unit === "%";
+        const u = unitOf_(t), pct = u === "%";
         const spread = c.n > 1 ? ` · spread ${c.min.toFixed(1)}–${c.max.toFixed(1)}` : "";
         return (
             <Tooltip arrow placement="left" title={
                 `${agg === "median" ? "Median" : "Latest"} of n=${c.n} run${c.n === 1 ? "" : "s"}${spread}`
                 + ` · ${c.cases ?? "?"} case(s) · newest ${c.at.slice(0, 10)}`}>
                 <Box component="span" sx={{ fontWeight: 700, cursor: "help", color: pct ? evalColor(c.value) : "text.primary" }}>
-                    {c.value.toFixed(1)}{pct ? "%" : ` ${intel.unit}`}
+                    {fmtVal(c.value, u)}
                 </Box>
             </Tooltip>
         );
@@ -1018,9 +1194,9 @@ const ModelsBenchmarks = () => {
                 + (partial ? ` ⚠ PARTIAL: ${ranTiers} of ${intel.tiers.length} columns ran, so this is NOT comparable with a full run.` : "")}>
                 <Box component="span" sx={{
                     fontWeight: 800, fontSize: 13.5, cursor: "help",
-                    color: partial ? "text.secondary" : (intel.unit === "%" ? evalColor(overall) : "text.primary"),
+                    color: partial ? "text.secondary" : evalColor(overall),
                 }}>
-                    {overall.toFixed(1)}{intel.unit === "%" ? "%" : ` ${intel.unit}`}
+                    {overall.toFixed(1)}%
                     {partial && (
                         <Box component="span" sx={{ fontSize: 10, fontWeight: 700, color: "warning.main", ml: 0.5 }}>
                             ⚠{ranTiers}/{intel.tiers.length}
@@ -1035,7 +1211,7 @@ const ModelsBenchmarks = () => {
     // then "untested". The page NEVER computes an impossibility - it believes
     // a recorded verdict and says nothing otherwise.
     const absence = (mach: string, row: RowDef): { imp: boolean; why: string } => {
-        const entered = model.wontFit.get(`${mach}|${row.key}`);
+        const entered = vm.wontFit.get(`${mach}|${row.key}`);
         if (entered) return { imp: true, why: entered };
         // ⛔ NOTHING ELSE MAKES A CELL "WON'T FIT". Only a RECORDED verdict - a
         // real load that the box refused, with its own error - can say that.
@@ -1077,7 +1253,7 @@ const ModelsBenchmarks = () => {
     };
 
     const sortVal = (row: RowDef, mach: string): number => {
-        const m = model.meas.get(`${mach}|${row.key}`);
+        const m = vm.meas.get(`${mach}|${row.key}`);
         if (!m) return -Infinity;
         const rc = rungOfCol(sort.col);
         const v = rc ? (m.rung[rc.k]?.[rc.m] ?? null)
@@ -1110,20 +1286,70 @@ const ModelsBenchmarks = () => {
     // Filter options come from ALL rows, not the filtered subset, so options
     // do not vanish as you filter a different column (house rule).
     const allRows = useMemo(() => [...model.rowDefs.values()], [model]);
+    const REGIME_LABELS: Record<Regime, string> = { vram: "all in VRAM", ram: "experts → RAM", ssd: "paged from SSD", paged: "paged to RAM" };
+    const valuesFor = (field: string): string[] =>
+        field === "machine" ? vm.machineNames :
+        field === "regime" ? Object.values(REGIME_LABELS) :
+        field === "outcome" ? ["measured", "failed"] :
+        distinctValues(allRows, r => rowText(r, field));
+    // A saved pick that no longer exists (a renamed machine, a retired quant) is kept, never
+    // cleared behind the user's back, but it filters nothing: liveFilters drops it, and a
+    // warning beside "clear filters" names it. Judged only once every label input has loaded.
+    // The band filters are fixed options, never stale.
+    const stalePicks = useMemo(() => {
+        const out: ColumnFilters = {};
+        if (!labelsReady || !allRows.length) return out;
+        for (const [field, picked] of Object.entries(filters)) {
+            if (!picked?.length || field === "rprefill" || field === "rgen") continue;
+            // A machine pick names a machine column or a group column: both are real, whichever view is on.
+            const live = new Set(field === "machine" ? [...model.machineNames, ...vm.machineNames] : valuesFor(field));
+            const gone = picked.filter(v => !live.has(v));
+            if (gone.length) out[field] = gone;
+        }
+        return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [filters, model, vm, labelsReady]);
+    const liveFilters = useMemo(() => {
+        const out: ColumnFilters = {};
+        for (const [field, picked] of Object.entries(filters))
+            out[field] = (picked ?? []).filter(v => !stalePicks[field]?.includes(v));
+        return out;
+    }, [filters, stalePicks]);
+    const staleList = Object.values(stalePicks).flat();
     // The machine filter hides a machine's column block. Rows with no cell and no
-    // verdict on a shown
-    // machine drop out with it.
-    const pickedMachines = filters.machine ?? [];
+    // verdict on a shown machine drop out with it.
+    const pickedMachines = [...new Set((liveFilters.machine ?? []).map(m => vm.colOf.get(m) ?? m))];
     // The placement filter hides whole regime bands - pick "all in VRAM" to read
     // only what fits the cards (no overspill results).
-    const REGIME_LABELS: Record<Regime, string> = { vram: "all in VRAM", ram: "experts → RAM", ssd: "paged from SSD", paged: "paged to RAM" };
-    const pickedRegimes = filters.regime ?? [];
+    const pickedRegimes = liveFilters.regime ?? [];
     const regimeShown = (r: Regime) => !pickedRegimes.length || pickedRegimes.includes(REGIME_LABELS[r]);
-    const shownMachines = model.machineNames.filter(m => !pickedMachines.length || pickedMachines.includes(m));
-    const valuesFor = (field: string): string[] =>
-        field === "machine" ? model.machineNames :
-        field === "regime" ? Object.values(REGIME_LABELS) :
-        distinctValues(allRows, r => rowText(r, field));
+    // The reader orders the machine blocks with ◀ ▶ on each header (remembered in this browser); a
+    // machine never placed keeps its default spot after the placed ones (fastest first).
+    const shownMachines = vm.machineNames.filter(m => !pickedMachines.length || pickedMachines.includes(m))
+        .map((m, i) => ({ m, i, at: machOrder.indexOf(m) }))
+        .sort((a, b) => (a.at < 0 ? 1e6 + a.i : a.at) - (b.at < 0 ? 1e6 + b.i : b.at))
+        .map(x => x.m);
+    const moveMachine = (mach: string, dir: -1 | 1) => {
+        const order = [...shownMachines];
+        const i = order.indexOf(mach), j = i + dir;
+        if (i < 0 || j < 0 || j >= order.length) return;
+        [order[i], order[j]] = [order[j], order[i]];
+        // Machines filtered out of view keep their place, after the visible ones.
+        setMachOrder([...order, ...machOrder.filter(m => !order.includes(m))]);
+    };
+    // A column's Lab machine: the machine its rows were posted on (a pair's head), else the label's role.
+    const labMachineOf = (label: string) => vm.labelMachine.get(label) ?? model.labelMachine.get(label) ?? machineRole(label);   // a group column, or one of its members
+    // The sentiment boxes over a column: one per Lab machine that holds a sentiment. A pair and its head
+    // alone ('Sparks A+B', 'Spark A') share the head's record, so the pair speaks once, under the pair's label.
+    const sentimentLabels = (mach: string): string[] => {
+        const byHead = new Map<string, string>();
+        for (const label of vm.members.get(mach) ?? [mach]) {
+            const who = model.labelMachine.get(label) ?? machineRole(label);
+            const prev = byHead.get(who);
+            if (!prev || (model.labelMachines.get(label)?.length ?? 1) > (model.labelMachines.get(prev)?.length ?? 1)) byHead.set(who, label);
+        }
+        return [...byHead.values()];
+    };
 
     // Column plumbing. Identity columns sit between Model and the machine
     // groups; metric columns repeat per machine. Widths fixed so sections
@@ -1151,9 +1377,9 @@ const ModelsBenchmarks = () => {
     const COLS: { key: ColKey; label: string; sub: string; w: number }[] = visibleMatrixCols.flatMap((f: MatrixField): { key: ColKey; label: string; sub: string; w: number }[] => {
         const k = /^(\d+)k$/.exec(f);
         if (k) { const n = Number(k[1]); return [{ key: `pp${n}`, label: `${n}K`, sub: "prefill", w: 66 }, { key: `gen${n}`, label: `${n}K`, sub: "tok/s", w: 56 }]; }
-        // The field key stays "x4" (browsers persist it); the header does not promise four -
-        // each cell names its own N when it is not 4 (GLM-5.3-Flash ran 1 stream).
-        if (f === "x4") return [{ key: "each", label: "4K streams", sub: "each / total", w: 88 }];
+        // The field key stays "x4" (browsers persist it); neither the header nor the cell
+        // promises four or 4K - the cell names its own depth and N ("32k ×4", "×2 streams").
+        if (f === "x4") return [{ key: "each", label: "Streams", sub: "each / total", w: 88 }];
         if (f === "ttft") return [{ key: "ttft", label: "TTFT", sub: "4K, s", w: 58 }];
         return [{ key: "watts", label: "watts", sub: "", w: 54 }];
     });
@@ -1281,7 +1507,7 @@ const ModelsBenchmarks = () => {
                         need <em>not</em> be in your catalog — plus <code>metric</code>. The SPEED metrics are{" "}
                         <code>gen_tok_s</code> · <code>prompt_tok_s</code> · <code>gen_tok_s_aggregate</code> · <code>gpu_watts_avg</code> · <code>vram_gb</code> · <code>cold_load_s</code>{" "}
                         (anything else is a scored suite — see below),{" "}
-                        <code>machine</code>, <code>scenario</code> (a prompt depth: <code>4k</code> · <code>16k</code> · <code>32k</code> · <code>64k</code> · <code>128k</code> · <code>256k</code>, or <code>4k_xN</code> for N simultaneous streams),
+                        <code>machine</code>, <code>scenario</code> (a prompt depth: <code>4k</code> · <code>16k</code> · <code>32k</code> · <code>64k</code> · <code>128k</code> · <code>256k</code>, or <code>&lt;depth&gt;_xN</code> for N simultaneous streams — v5 drives the concurrency stage at tg1024, at the deepest rung the window fits),
                         and <strong>the setup, captured at run time</strong>: <code>quant</code>, <code>contextTokens</code>,{" "}
                         <code>slots</code>, <code>kvPrecision</code>, <code>mtp</code>, <code>vision</code>, <code>engine</code>, <code>weightsGb</code>.
                         Read those from the running server (llama-server: <code>/props?model=&lt;id&gt;</code>) — never from a
@@ -1309,6 +1535,13 @@ const ModelsBenchmarks = () => {
                         tab, and every row carrying it lands together. Without it the family prefix is used
                         instead, which works but splits <code>gen_tok_s</code> and <code>prompt_tok_s</code>
                         into two tabs, so name it. The tab shows a count of the rows beneath it.
+                        <br /><br />
+                        <strong>Describe the suite</strong> — JR keeps no list of suites, so what a reader
+                        sees is what you send, read from your newest row: <code>suite_name</code> is the tab
+                        and heading (default: <code>suite</code>), <code>suite_description</code> a sentence or
+                        two under it, and each <code>suite_columns</code> entry may be an object{" "}
+                        <code>{"{key, label, description}"}</code> — the label is the heading, the description
+                        its tooltip, and the list order is the column order.
                         <br /><br />
                         <strong>Values are pass rates, 0–100</strong> — not durations, not counts, not
                         seconds. 100 is the only score meaning nothing failed. Send <code>cases</code> per
@@ -1343,8 +1576,8 @@ const ModelsBenchmarks = () => {
                         the contract is the interface, not this script.
                     </>],
                     ["run", "Running it", <>
-                        1. Mint a bearer key in Settings → Local MCP and add your models with{" "}
-                        <code>models_add_model</code> (or let an agent do it via <code>models_query</code> first).{" "}
+                        1. Mint a bearer key in Settings → Local MCP. Models enter the catalog from their folders:
+                        add a storage location on the Catalog page (or <code>models_set_storage_location</code>) and refresh.{" "}
                         2. Start the harness <i>detached</i> on a coordinator that can reach your inference
                         boxes — never on the box being measured, and not supervised by an agent whose own
                         model is being benched. 3. Rows appear here as they land, grouped by exact config.
@@ -1424,6 +1657,14 @@ const ModelsBenchmarks = () => {
                                 <ToggleButton value="latest" sx={{ px: 1.5, fontSize: 12, textTransform: "none" }}>Latest</ToggleButton>
                                 <ToggleButton value="median" sx={{ px: 1.5, fontSize: 12, textTransform: "none" }}>Median</ToggleButton>
                             </ToggleButtonGroup>
+                            {matrixGroups.length > 0 && (
+                                <Tooltip arrow title="Group: the machines of a matrix group (Machines page, 'Applies to: Benchmarks matrix') share one column; a setup run on several shows the newest run">
+                                    <ToggleButtonGroup size="small" exclusive value={colsBy} onChange={(_, v) => v && setColsBy(v)} sx={{ height: 32 }}>
+                                        <ToggleButton value="machine" sx={{ px: 1.5, fontSize: 12, textTransform: "none" }}>Machines</ToggleButton>
+                                        <ToggleButton value="group" sx={{ px: 1.5, fontSize: 12, textTransform: "none" }}>Groups</ToggleButton>
+                                    </ToggleButtonGroup>
+                                </Tooltip>
+                            )}
                             </Box>
                             </Box>
                             </AccordionSummary>
@@ -1437,16 +1678,16 @@ const ModelsBenchmarks = () => {
                 chips in the box, and "any of" in the label - the plain
                 comma-joined text read as a single choice. */}
             <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, mb: 1.25, flexWrap: "wrap" }}>
-                {([["machine", "Machine"], ["regime", "Placement"], ["model", "Model"], ["quant", "Quant"], ["ctx", "Context"], ["kv", "KV"], ["slots", "Slots"], ["ram", "Layers in RAM"], ["ub", "Batch"], ["split", "Split"],
-                   ["rprefill", "128K RAG Prefill"], ["rgen", "128K RAG Tok/s"]] as const).map(([field, label]) => {
+                {([["machine", "Machine"], ["regime", "Placement"], ["outcome", "Outcome"], ["model", "Model"], ["quant", "Quant"], ["ctx", "Context"], ["kv", "KV"], ["slots", "Slots"], ["ram", "Layers in RAM"], ["ub", "Batch"], ["split", "Split"],
+                   ["rprefill", "128K prefill band"], ["rgen", "128K tok/s band"]] as const).map(([field, label]) => {
                     const picked = filters[field] ?? [];
                     const title = `${label} · any of`;
-                    // The two RAG filters pick a BAND, judged on the 128K rung (the deep review
+                    // The two band filters pick a BAND, judged on the 128K rung (the deep review
                     // figure): a row stays when any machine's 128K figure falls in a picked band.
                     const bandOptions = field === "rprefill"
-                        ? [["green", `green ≥${PREFILL_GREEN.toLocaleString()}`], ["amber", `amber ${PREFILL_AMBER.toLocaleString()}–${PREFILL_GREEN.toLocaleString()}`], ["red", `red <${PREFILL_AMBER.toLocaleString()}`]]
+                        ? [["green", `green ≥${bands.prefillGreen.toLocaleString()}`], ["amber", `amber ${bands.prefillAmber.toLocaleString()}–${bands.prefillGreen.toLocaleString()}`], ["red", `red <${bands.prefillAmber.toLocaleString()}`]]
                         : field === "rgen"
-                        ? [["green", `green ≥${RAG_GREEN}`], ["amber", `amber ${RAG_AMBER}–${RAG_GREEN}`], ["red", `red <${RAG_AMBER}`]]
+                        ? [["green", `green ≥${bands.genGreen}`], ["amber", `amber ${bands.genAmber}–${bands.genGreen}`], ["red", `red <${bands.genAmber}`]]
                         : null;
                     const options: [string, string][] = bandOptions
                         ? bandOptions as [string, string][]
@@ -1485,25 +1726,63 @@ const ModelsBenchmarks = () => {
                 {activeFilterCount(filters) > 0 && (
                     <Chip label="clear filters" size="small" variant="outlined" onClick={() => setFilters({})} />
                 )}
+                {staleList.length > 0 && (
+                    <Tooltip arrow title={`Saved picks that no longer exist, ignored until cleared: ${staleList.join(", ")}`}>
+                        <Chip size="small" color="warning" variant="outlined"
+                            label={`${staleList.length} saved ${staleList.length === 1 ? "pick no longer exists" : "picks no longer exist"} · clear now`}
+                            onClick={() => setFilters(f => Object.fromEntries(Object.entries(f)
+                                .map(([k, v]) => [k, (v ?? []).filter(x => !stalePicks[k]?.includes(x))])))} />
+                    </Tooltip>
+                )}
             </Box>
             {/* The bands, one row per scale: prefill first (a prompt is read before
                 the answer is typed), tok/s beneath. */}
             <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1, lineHeight: 1.7 }}>
                 <Box component="span" sx={{ display: "inline-block", width: 52, fontWeight: 700 }}>prefill</Box>
-                <Box component="span" sx={{ color: "success.main", fontWeight: 700 }}>green ≥{PREFILL_GREEN.toLocaleString()}</Box> a repo reads in half a minute ·{" "}
-                <Box component="span" sx={{ color: "warning.main", fontWeight: 700 }}>amber {PREFILL_AMBER.toLocaleString()}–{PREFILL_GREEN.toLocaleString()}</Box> about a minute ·{" "}
-                <Box component="span" sx={{ color: "error.main", fontWeight: 700 }}>red &lt;{PREFILL_AMBER.toLocaleString()}</Box> minutes
+                <Box component="span" sx={{ color: "success.main", fontWeight: 700 }}>green ≥{bands.prefillGreen.toLocaleString()}</Box> a repo reads in half a minute ·{" "}
+                <Box component="span" sx={{ color: "warning.main", fontWeight: 700 }}>amber {bands.prefillAmber.toLocaleString()}–{bands.prefillGreen.toLocaleString()}</Box> about a minute ·{" "}
+                <Box component="span" sx={{ color: "error.main", fontWeight: 700 }}>red &lt;{bands.prefillAmber.toLocaleString()}</Box> minutes
                 <br />
                 <Box component="span" sx={{ display: "inline-block", width: 52, fontWeight: 700 }}>tok/s</Box>
-                <Box component="span" sx={{ color: "success.main", fontWeight: 700 }}>green ≥{RAG_GREEN}</Box> feels instant ·{" "}
-                <Box component="span" sx={{ color: "warning.main", fontWeight: 700 }}>amber {RAG_AMBER}–{RAG_GREEN}</Box> usable ·{" "}
-                <Box component="span" sx={{ color: "error.main", fontWeight: 700 }}>red &lt;{RAG_AMBER}</Box> you&#39;ll wait
+                <Box component="span" sx={{ color: "success.main", fontWeight: 700 }}>green ≥{bands.genGreen}</Box> feels instant ·{" "}
+                <Box component="span" sx={{ color: "warning.main", fontWeight: 700 }}>amber {bands.genAmber}–{bands.genGreen}</Box> usable ·{" "}
+                <Box component="span" sx={{ color: "error.main", fontWeight: 700 }}>red &lt;{bands.genAmber}</Box> you&#39;ll wait
+                <Tooltip title="Edit the bands" arrow>
+                    <IconButton size="small" sx={{ p: 0.25, ml: 0.5 }} onClick={() => setBandEdit({ ...bands })}>
+                        <EditIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                </Tooltip>
                 {model.ctxKs.length === 0 && " — no measurements yet; connect a suite above and this page fills itself"}
             </Typography>
 
             {/* SENTIMENT: each shown machine's standing verdict, above
                 the matrix - what the box is good for and what an upgrade would buy. Written
                 on the Lab machine (lab_update_machine sentiment), one card per machine. */}
+            <Dialog open={!!bandEdit} onClose={() => setBandEdit(null)} maxWidth="xs" fullWidth>
+                <DialogTitle>Speed bands</DialogTitle>
+                <DialogContent>
+                    <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                        At or above green is green; at or above amber is amber; below amber is red. Every Models page colours by these.
+                    </Typography>
+                    {bandEdit && (
+                        <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1.5 }}>
+                            {([["prefillGreen", "Prefill green, tok/s"], ["prefillAmber", "Prefill amber, tok/s"],
+                               ["genGreen", "Decode green, tok/s"], ["genAmber", "Decode amber, tok/s"]] as [keyof Bands, string][]).map(([k, label]) => (
+                                <TextField key={k} label={label} size="small" type="number" value={bandEdit[k]}
+                                    onChange={e => setBandEdit(b => b ? { ...b, [k]: Number(e.target.value) } : b)} />
+                            ))}
+                        </Box>
+                    )}
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={() => setBandEdit(null)}>Cancel</Button>
+                    <Button variant="contained" onClick={async () => {
+                        if (!bandEdit) return;
+                        const err = await saveBands(bandEdit);
+                        if (err) setError(err); else setBandEdit(null);
+                    }}>Save</Button>
+                </DialogActions>
+            </Dialog>
             <Dialog open={!!sentEdit} onClose={() => !sentSaving && setSentEdit(null)} maxWidth="sm" fullWidth>
                 <DialogTitle>{sentEdit?.mach} · sentiment</DialogTitle>
                 <DialogContent sx={{ pt: "8px !important" }}>
@@ -1516,7 +1795,7 @@ const ModelsBenchmarks = () => {
                     <Button onClick={() => setSentEdit(null)} disabled={sentSaving}>Cancel</Button>
                     <Button variant="contained" disabled={sentSaving} onClick={async () => {
                         if (!sentEdit) return;
-                        const id = machineIds.get(machineRole(sentEdit.mach));
+                        const id = machineIds.get(labMachineOf(sentEdit.mach));
                         if (id == null) return;
                         setSentSaving(true);
                         try {
@@ -1527,7 +1806,8 @@ const ModelsBenchmarks = () => {
                             if (!res.ok) throw new Error(await res.text());
                             setSentiments(prev => {
                                 const next = new Map(prev);
-                                if (sentEdit.text.trim()) next.set(sentEdit.mach, sentEdit.text.trim()); else next.delete(sentEdit.mach);
+                                const key = labMachineOf(sentEdit.mach);
+                                if (sentEdit.text.trim()) next.set(key, sentEdit.text.trim()); else next.delete(key);
                                 return next;
                             });
                             setSentEdit(null);
@@ -1540,7 +1820,54 @@ const ModelsBenchmarks = () => {
                 </DialogActions>
             </Dialog>
 
-            {(() => { sentimentPlaced.current = false; return null; })()}
+            {/* SENTIMENT: each column's standing verdict, above every context section (not inside the
+                first one) and collapsible. One card per Lab machine record: a folded group column
+                shows one per pair, never the pair and its head twice. Stored on the Lab machine; the
+                pencil edits it. */}
+            {shownMachines.length > 0 && (
+                <Paper sx={{ p: "12px 20px", mt: 3 }}>
+                    <Typography onClick={() => setSentimentOpen(!sentimentOpen)}
+                        sx={{ ...eyebrowSx, cursor: "pointer", userSelect: "none", display: "flex", alignItems: "center", gap: 1 }}>
+                        <Box component="span" sx={{ fontSize: 10 }}>{sentimentOpen ? "▾" : "▸"}</Box>
+                        Sentiment
+                    </Typography>
+                    <Collapse in={sentimentOpen} timeout="auto" unmountOnExit>
+                        {/* Aligned by measurement (layout effect above): a spacer as wide as the first table's
+                            Model + ID columns, then one block per machine as wide as its column block, and the
+                            strip follows that table's horizontal scroll. */}
+                        <Box data-sent-strip sx={{ mt: 1.5, mx: "-20px", overflow: "hidden" }}>   {/* edge to edge, like the section Papers */}
+                        <Box sx={{ display: "flex", alignItems: "stretch", width: "max-content" }}>
+                            <Box data-sent-spacer sx={{ flexShrink: 0 }} />
+                            {shownMachines.map(mach => (
+                            <Box key={mach} data-sent-mach={mach} sx={{ flexShrink: 0, width: 360, pr: 1, display: "flex", flexDirection: "column", gap: 0.75 }}>
+                            {sentimentLabels(mach).map(label => {
+                                const who = model.labelMachine.get(label) ?? machineRole(label);
+                                return (
+                                    <Box key={label} sx={{ border: `1px solid ${LINE}`, borderLeft: "3px solid", borderLeftColor: sentiments.has(who) ? "primary.main" : LINE, borderRadius: "6px", p: "8px 12px", whiteSpace: "normal", flex: 1 }}>
+                                        <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 0.5 }}>
+                                            <Typography sx={{ ...eyebrowSx, fontSize: 10.5 }}>{label} · sentiment</Typography>
+                                            {machineIds.has(who) && (
+                                                <Tooltip title="Edit sentiment" arrow>
+                                                    <IconButton size="small" sx={{ p: 0.25 }}
+                                                        onClick={() => setSentEdit({ mach: label, text: sentiments.get(who) ?? "" })}>
+                                                        <EditIcon sx={{ fontSize: 15 }} />
+                                                    </IconButton>
+                                                </Tooltip>
+                                            )}
+                                        </Box>
+                                        <Typography sx={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-line", color: sentiments.has(who) ? "text.primary" : "text.disabled" }}>
+                                            {sentiments.get(who) ?? "No sentiment yet - the pencil adds one."}
+                                        </Typography>
+                                    </Box>
+                                );
+                            })}
+                            </Box>
+                            ))}
+                        </Box>
+                        </Box>
+                    </Collapse>
+                </Paper>
+            )}
             {model.ctxKs.map(ctxK => {
                 // Rows for this section, split by placement, filtered on row
                 // identity, then sorted section-wide by the anchor machine.
@@ -1562,7 +1889,7 @@ const ModelsBenchmarks = () => {
                 // measured, with only that band's cells in it - the others point to where
                 // their number lives.
                 const cellRegime = (mach: string, r: RowDef): Regime | null => {
-                    const m = model.meas.get(`${mach}|${r.key}`);
+                    const m = vm.meas.get(`${mach}|${r.key}`);
                     if (!m) return null;
                     if (m.disk.length && median(m.disk) >= PAGING_MBS) return "ssd";
                     // ⚠️ Only for setups that place NOTHING in RAM on purpose: the Windows
@@ -1578,17 +1905,21 @@ const ModelsBenchmarks = () => {
                 const REGIME_LABEL: Record<Regime, string> = {
                     vram: "all in VRAM", ram: "experts → RAM", ssd: "paged from SSD", paged: "paged to system RAM"
                 };
-                const { rprefill: pickPre, rgen: pickGen, machine: _pickMach, regime: _pickRegime, ...colFilters } = filters;
-                const bandOf = (v: number | null, green: number, amber: number) =>
-                    v == null ? null : v >= green ? "green" : v >= amber ? "amber" : "red";
+                const { rprefill: pickPre, rgen: pickGen, machine: _pickMach, regime: _pickRegime, outcome: pickOutcome, ...colFilters } = liveFilters;
+                // OUTCOME: measured = a shown machine has a number for the setup; failed = none does, only a
+                // won't-load refusal. A setup with numbers and one FAILED rung is measured.
+                const outcomeOf = (r: RowDef) => shownMachines.some(mach => vm.meas.has(`${mach}|${r.key}`)) ? "measured" : "failed";
+                const passesOutcome = (r: RowDef) => !pickOutcome?.length || pickOutcome.includes(outcomeOf(r));
+                const bandOf = (v: number | null, green: number, amber: number) =>   // on the value as shown, like the colours
+                    v == null ? null : Math.round(v) >= green ? "green" : Math.round(v) >= amber ? "amber" : "red";
                 const bandsActive = !!(pickPre?.length || pickGen?.length);
                 // One machine's cell against the band filters. A row stays when ANY
                 // machine passes; the machines that do not are struck through in red.
                 const machinePasses = (mach: string, r: RowDef) => {
-                    const m = model.meas.get(`${mach}|${r.key}`);
+                    const m = vm.meas.get(`${mach}|${r.key}`);
                     if (!m) return false;
-                    const okPre = !pickPre?.length || pickPre.includes(bandOf(m.rung[RUNGS.deep]?.pp ?? null, PREFILL_GREEN, PREFILL_AMBER) ?? "");
-                    const okGen = !pickGen?.length || pickGen.includes(bandOf(m.rung[RUNGS.deep]?.gen ?? null, RAG_GREEN, RAG_AMBER) ?? "");
+                    const okPre = !pickPre?.length || pickPre.includes(bandOf(m.rung[RUNGS.deep]?.pp ?? null, bands.prefillGreen, bands.prefillAmber) ?? "");
+                    const okGen = !pickGen?.length || pickGen.includes(bandOf(m.rung[RUNGS.deep]?.gen ?? null, bands.genGreen, bands.genAmber) ?? "");
                     return okPre && okGen;
                 };
                 const passesBands = (r: RowDef) =>
@@ -1598,8 +1929,8 @@ const ModelsBenchmarks = () => {
                     const rows = [...model.rowDefs.values()]
                         .filter(r => r.ctxK === ctxK && (shownMachines.some(mach => cellRegime(mach, r) === regime)
                             // a verdict-only row (measured nowhere) sits in the band its own config implies
-                            || (!shownMachines.some(mach => model.meas.has(`${mach}|${r.key}`)) && shownMachines.some(mach => model.wontFit.has(`${mach}|${r.key}`)) && (r.spilled ? "ram" : "vram") === regime)))
-                        .filter(r => passesFilters(r, colFilters, rowText) && passesBands(r));
+                            || (!shownMachines.some(mach => vm.meas.has(`${mach}|${r.key}`)) && shownMachines.some(mach => vm.wontFit.has(`${mach}|${r.key}`)) && (r.spilled ? "ram" : "vram") === regime)))
+                        .filter(r => passesFilters(r, colFilters, rowText) && passesBands(r) && passesOutcome(r));
                     const anchor = sort.machine && shownMachines.includes(sort.machine)
                         ? sort.machine : shownMachines[0];
                     return rows.sort((a, b) => {
@@ -1613,15 +1944,11 @@ const ModelsBenchmarks = () => {
                 };
                 const vramRows = rowsFor("vram"), spillRows = rowsFor("ram"), pagedRows = rowsFor("ssd"), sharedRows = rowsFor("paged");
                 if (vramRows.length + spillRows.length + pagedRows.length + sharedRows.length === 0) return null;
-                // The sentiment row rides the first section that actually renders - filters can
-                // hide the smallest windows, and then it vanished with them.
-                const withSentiment = !sentimentPlaced.current;
-                sentimentPlaced.current = true;
                 // The caption states the measured spill, so the band explains itself.
                 const sharedCap = (() => {
                     const gbs: number[] = [];
                     for (const r of sharedRows) for (const mach of shownMachines) {
-                        const m = model.meas.get(`${mach}|${r.key}`);
+                        const m = vm.meas.get(`${mach}|${r.key}`);
                         if (m && m.shared.length && cellRegime(mach, r) === "paged") gbs.push(median(m.shared));
                     }
                     if (!gbs.length) return "paged to system RAM (Windows)";
@@ -1633,7 +1960,7 @@ const ModelsBenchmarks = () => {
                 const pagedCap = (() => {
                     const rates: number[] = [];
                     for (const r of pagedRows) for (const mach of shownMachines) {
-                        const m = model.meas.get(`${mach}|${r.key}`);
+                        const m = vm.meas.get(`${mach}|${r.key}`);
                         if (m && m.disk.length && cellRegime(mach, r) === "ssd") rates.push(median(m.disk));
                     }
                     if (!rates.length) return "paged from SSD";
@@ -1657,7 +1984,7 @@ const ModelsBenchmarks = () => {
                 const spillCap = "MoE experts → system RAM";
                 const bandRow = (label: string, spill: boolean) => (
                     <Box component="tr" key={label}>
-                        <Box component="td" colSpan={totalCols} sx={{
+                        <Box component="td" colSpan={totalCols - 1} sx={{
                             fontSize: 10, fontWeight: 700, letterSpacing: "0.09em", textTransform: "uppercase",
                             p: "8px 16px",
                             bgcolor: spill ? WARN_BG : HOVER,
@@ -1665,6 +1992,7 @@ const ModelsBenchmarks = () => {
                             borderTop: "1px solid", borderBottom: "1px solid",
                             borderColor: spill ? WARN_LINE : LINE
                         }}>{label}</Box>
+                        <Box component="td" />
                     </Box>
                 );
 
@@ -1684,7 +2012,7 @@ const ModelsBenchmarks = () => {
                     const machTuning = (() => {
                         if (row.tensorSplit || row.ubatch) return [] as string[];
                         const per = shownMachines.flatMap(mach => {
-                            const t = model.meas.get(`${mach}|${row.key}`)?.tuning;
+                            const t = vm.meas.get(`${mach}|${row.key}`)?.tuning;
                             return t ? [{ mach, t }] : [];
                         });
                         // One tuning across the row reads plain; only a real
@@ -1699,6 +2027,11 @@ const ModelsBenchmarks = () => {
                                 <Box>
                                     <Typography sx={{ fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap", lineHeight: 1.25 }}>
                                         {displayModel(row.label)}
+                                        {row.modelId != null && servedBy.has(row.modelId) && (
+                                            <Tooltip arrow placement="top" title={`Currently served on ${[...new Set(servedBy.get(row.modelId)!)].join(", ")}`}>
+                                                <Box component="span" sx={{ color: "#f5c518", ml: "4px", cursor: "help" }}>★</Box>
+                                            </Tooltip>
+                                        )}
                                     </Typography>
                                     {/* The RUNTIME that produced the number. Two builds can
                                         serve the same model at different speeds, and a
@@ -1707,13 +2040,13 @@ const ModelsBenchmarks = () => {
                                         buried in a tooltip. */}
                                     {(row.engine || row.offload || row.tensorSplit || row.ubatch || machTuning.length > 0) && (
                                         <Tooltip arrow placement="bottom-start"
-                                            title={`engine build: ${row.engine ?? "unknown"}`
+                                            title={`engine build: ${row.engineBuild ?? row.engine ?? "unknown"}`
                                                 + (row.offload ? ` · --n-cpu-moe ${row.offload.layers ?? "all"}` : "")
                                                 + (row.tensorSplit ? ` · --tensor-split ${row.tensorSplit}` : "")
                                                 + (row.ubatch ? ` · -ub ${row.ubatch}` : "")
                                                 + (row.ot ? ` · -ot ${row.ot}` : "")
                                                 + (machTuning.length ? ` · ${machTuning.join(" · ")}` : "")}>
-                                            <Typography sx={{ fontSize: 10, color: "text.secondary", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", mt: "1px", cursor: "help", lineHeight: 1.2 }}>
+                                            <Typography sx={{ fontSize: 10, color: "text.secondary", whiteSpace: "nowrap", mt: "1px", cursor: "help", lineHeight: 1.2 }}>
                                                 {engineLabel(row.engine, row.quant)}
                                                 {row.offload && (
                                                     <Box component="span">
@@ -1761,8 +2094,8 @@ const ModelsBenchmarks = () => {
                                             </Typography>
                                             <Typography sx={{ fontSize: 11, opacity: 0.85 }}>
                                                 Ask your agent to run it - with no arguments it lists
-                                                every unlinked name; add the model with
-                                                models_add_model first if you do not have it yet.
+                                                every unlinked name; a model not yet in the catalog
+                                                enters from its folder (Catalog → Locations).
                                             </Typography>
                                         </Box>
                                     }>
@@ -1805,7 +2138,7 @@ const ModelsBenchmarks = () => {
                             const cell = (
                                 <Box component="td" key={c.field} sx={{
                                     ...idCellSx(c.align),
-                                    pr: c.align === "right" ? "10px" : 0,
+                                    pr: c.align === "right" ? "10px" : "8px",
                                     color: bad ? "error.main" : disp === "—" ? MUTED : TEXT,
                                     fontWeight: bad ? 600 : 400
                                 }}>{why ? <Tooltip title={why} arrow placement="top"><Box component="span" sx={{ cursor: "help" }}>{disp}</Box></Tooltip> : disp}</Box>
@@ -1813,7 +2146,7 @@ const ModelsBenchmarks = () => {
                             return cell;
                         })}
                         {shownMachines.map(mach => {
-                            const m = model.meas.get(`${mach}|${row.key}`);
+                            const m = vm.meas.get(`${mach}|${row.key}`);
                             const here = cellRegime(mach, row);
                             if (m && here && here !== band) {
                                 // Measured on this machine, but in a different regime: its
@@ -1908,12 +2241,19 @@ const ModelsBenchmarks = () => {
                                         }
                                         const banded = rc?.m === "gen" || c.key === "each";
                                         const isWatts = c.key === "watts";
+                                        // ⛔ `each` ABOVE `total` IS NOT A SPEED - IT IS A RUN THAT DID NOT
+                                        // OVERLAP. v4's tg128 concurrency stage measured streams decoding almost
+                                        // alone (the coding pair read 67 each inside a 30-total run) and the cell
+                                        // painted 67 green as if four sessions each got 67. Amber and a tooltip
+                                        // say what actually happened (2026-10-24).
+                                        const eachSuspect = c.key === "each" && v != null && m.total != null
+                                            && m.streams != null && m.streams > 1 && v > m.total;
                                         // Prefill is banded on its OWN scale (how long a big
                                         // prompt takes to read), never on the tok/s bands.
                                         const cellColor = isWatts ? MUTED
                                             : v == null ? "text.disabled"
                                             : rc?.m === "pp" ? prefillColor(v)
-                                            : banded ? speedColor(v) : "text.primary";
+                                            : banded ? (eachSuspect ? "warning.main" : speedColor(v)) : "text.primary";
                                         // The honesty marker: n and min-max ride the 4K tok/s
                                         // number, since that is what the toggle aggregates.
                                         // Prefill cells carry their rung's time to first token.
@@ -1962,15 +2302,19 @@ const ModelsBenchmarks = () => {
                                                                 <Box component="span" sx={{ cursor: "help", fontStyle: "italic", fontWeight: 400, fontSize: 11, color: "text.disabled" }}>n/a · 1 slot</Box>
                                                             </Tooltip>
                                                         ) : v != null || m.total != null ? (
-                                                            <>
-                                                                {fmt(v)}
-                                                                <Box component="span" sx={{ color: "text.disabled", fontWeight: 500, mx: "3px" }}>/</Box>
-                                                                <Box component="span" sx={{ color: "text.primary" }}>{fmt(m.total)}</Box>
-                                                            </>
+                                                            <Tooltip title={eachSuspect
+                                                                ? "each > total: the streams' decode windows barely overlapped - the engine serialized the run, so each reads near-solo speed and total is the honest figure for concurrent use. v5 drives the stage long enough (tg1024, deepest fitting rung) to overlap."
+                                                                : ""} arrow placement="top">
+                                                                <Box component="span" sx={{ cursor: eachSuspect ? "help" : undefined }}>
+                                                                    {fmt(v)}
+                                                                    <Box component="span" sx={{ color: "text.disabled", fontWeight: 500, mx: "3px" }}>/</Box>
+                                                                    <Box component="span" sx={{ color: "text.primary" }}>{fmt(m.total)}</Box>
+                                                                </Box>
+                                                            </Tooltip>
                                                         ) : "–"
                                                     ) : fmt(v)}
-                                                {c.key === "each" && m.streams != null && m.streams > 1 && m.streams !== 4 && (
-                                                    <Box sx={{ fontSize: 8, fontWeight: 700, letterSpacing: "0.06em", color: "text.secondary", lineHeight: 1, mt: "2px" }}>×{m.streams} streams</Box>
+                                                {c.key === "each" && m.streams != null && m.streams > 1 && (m.streams !== 4 || (m.depth != null && m.depth !== 4)) && (
+                                                    <Box sx={{ fontSize: 8, fontWeight: 700, letterSpacing: "0.06em", color: "text.secondary", lineHeight: 1, mt: "2px" }}>{m.depth != null ? `${m.depth}k ×${m.streams}` : `×${m.streams} streams`}</Box>
                                                 )}
                                                 {c.key === "each" && row.slots === 1 && m.streams !== 1 && m.total != null && (
                                                     <Box sx={{ fontSize: 8, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: "text.secondary", lineHeight: 1, mt: "2px" }}>queues</Box>
@@ -2013,10 +2357,10 @@ const ModelsBenchmarks = () => {
                 {/* Columns never clip (: NVFP4-HIGHEST was cut off): the
                     widths below are floors, the table grows to its widest value and scrolls
                     inside its box - a scrollbar over a clipped number. */}
-                <Box component="table" sx={{ borderCollapse: "collapse", width: "max-content", minWidth: TABLE_W, tableLayout: "auto", "& th, & td": { whiteSpace: "nowrap" } }}>
-                                    <colgroup>
-                                        <col style={{ width: MODEL_W }} />
-                                        {ID_COLS.map(c => <col key={c.field} style={{ width: c.w }} />)}
+                <Box component="table" className="bench-matrix" sx={{ borderCollapse: "collapse", width: "max-content", minWidth: TABLE_W, tableLayout: "auto", "& th, & td": { whiteSpace: "nowrap" } }}>
+                                    <colgroup data-idcols={ID_COLS.length}>
+                                        <col />
+                                        {ID_COLS.map(c => <col key={c.field} />)}   {/* auto-fit: a value like nvfp4_ds_mla sizes its column */}
                                         {shownMachines.map(mach => (
                                             <Fragment key={mach}>
                                                 {COLS.map(c => <col key={c.key} style={{ width: c.w }} />)}
@@ -2025,49 +2369,42 @@ const ModelsBenchmarks = () => {
                                         ))}
                                     </colgroup>
                                     <Box component="thead">
-                                        {/* SENTIMENT: each machine's standing verdict sits
-                                            in the matrix itself, one cell spanning exactly that machine's column
-                                            block, so it is as wide as the numbers under it and scrolls with them.
-                                            Top section only. Stored on the Lab machine; the pencil edits it. */}
-                                        {withSentiment && (
-                                            <Box component="tr">
-                                                <Box component="th" colSpan={1 + ID_COLS.length} />
-                                                {shownMachines.map(mach => (
-                                                    <Box component="th" key={mach} colSpan={COLS.length + 1} sx={{ p: "8px 8px 10px 0", verticalAlign: "top", textAlign: "left", fontWeight: 400 }}>
-                                                        <Box sx={{ border: `1px solid ${LINE}`, borderLeft: "3px solid", borderLeftColor: sentiments.has(mach) ? "primary.main" : LINE, borderRadius: "6px", p: "8px 12px", whiteSpace: "normal" }}>
-                                                            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 0.5 }}>
-                                                                <Typography sx={{ ...eyebrowSx, fontSize: 10.5 }}>{mach} · sentiment</Typography>
-                                                                {machineIds.has(mach) && (
-                                                                    <Tooltip title="Edit sentiment" arrow>
-                                                                        <IconButton size="small" sx={{ p: 0.25 }}
-                                                                            onClick={() => setSentEdit({ mach, text: sentiments.get(machineRole(mach)) ?? "" })}>
-                                                                            <EditIcon sx={{ fontSize: 15 }} />
-                                                                        </IconButton>
-                                                                    </Tooltip>
-                                                                )}
-                                                            </Box>
-                                                            <Typography sx={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-line", color: sentiments.has(mach) ? "text.primary" : "text.disabled" }}>
-                                                                {sentiments.get(machineRole(mach)) ?? "No sentiment yet - the pencil adds one."}
-                                                            </Typography>
-                                                        </Box>
-                                                    </Box>
-                                                ))}
-                                            </Box>
-                                        )}
                                         <Box component="tr">
                                             <Box component="th" colSpan={1 + ID_COLS.length} />
                                             {shownMachines.map(mach => (
-                                                <Box component="th" key={mach} colSpan={COLS.length + 1} sx={{ textAlign: "left", p: "7px 8px 2px 10px", borderLeft: `2px solid ${RULE_HEAVY}`, verticalAlign: "top", overflow: "hidden" }}>
-                                                    <Typography sx={{ fontSize: 13, fontWeight: 800, letterSpacing: "0.09em", textTransform: "uppercase", lineHeight: 1.2 }}>{mach}</Typography>
-                                                    {machineFacts.get(machineRole(mach))?.hw.length ? (
-                                                        // The inventory's own words, compacted (no vendor prefix) and
-                                                        // clipped to the block; the full line rides the tooltip.
-                                                        <Tooltip title={machineFacts.get(machineRole(mach))!.hw.join(" · ")} arrow placement="top">
-                                                            <Typography sx={{ fontSize: 10, color: "text.secondary", mt: "1px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontWeight: 400, cursor: "help" }}>
-                                                                {machineFacts.get(machineRole(mach))!.hw.map(l => l.replace(/^(NVIDIA|AMD|Intel)\s+/i, "").replace(/^(GeForce\s+)?RTX\s+/i, "")).join(" · ")}
-                                                            </Typography>
-                                                        </Tooltip>
-                                                    ) : null}
+                                                <Box component="th" key={mach} data-mach={mach} colSpan={COLS.length + 1} sx={{ textAlign: "left", p: "7px 8px 2px 10px", borderLeft: `2px solid ${RULE_HEAVY}`, verticalAlign: "top", overflow: "hidden" }}>
+                                                    <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+                                                        <Typography sx={{ fontSize: 13, fontWeight: 800, letterSpacing: "0.09em", textTransform: "uppercase", lineHeight: 1.2 }}>{mach}</Typography>
+                                                        {shownMachines.length > 1 && (
+                                                            <Box sx={{ ml: "auto", display: "flex", flexShrink: 0 }}>
+                                                                <Tooltip title="Move left" arrow>
+                                                                    <span><IconButton size="small" sx={{ p: 0.25 }} disabled={shownMachines.indexOf(mach) === 0}
+                                                                        onClick={() => moveMachine(mach, -1)}><ChevronLeftIcon sx={{ fontSize: 18 }} /></IconButton></span>
+                                                                </Tooltip>
+                                                                <Tooltip title="Move right" arrow>
+                                                                    <span><IconButton size="small" sx={{ p: 0.25 }} disabled={shownMachines.indexOf(mach) === shownMachines.length - 1}
+                                                                        onClick={() => moveMachine(mach, 1)}><ChevronRightIcon sx={{ fontSize: 18 }} /></IconButton></span>
+                                                                </Tooltip>
+                                                            </Box>
+                                                        )}
+                                                    </Box>
+                                                    {(() => {
+                                                        // Every box behind the column: "2 × EDGEXPERT-13SUS · 128 GB" for a matched pair,
+                                                        // "Veriton … · 128 GB + AI TOP ATOM · 128 GB" otherwise, one box as before.
+                                                        const lines = (vm.labelMachines.get(mach) ?? [labMachineOf(mach)])
+                                                            .map(n => machineFacts.get(n)?.hw ?? [])
+                                                            .filter(h => h.length)
+                                                            .map(h => h.map(l => l.replace(/^(NVIDIA|AMD|Intel)\s+/i, "").replace(/^(GeForce\s+)?RTX\s+/i, "")).join(" · "));
+                                                        if (!lines.length) return null;
+                                                        const text = lines.length > 1 && lines.every(l => l === lines[0]) ? `${lines.length} × ${lines[0]}` : lines.join(" + ");
+                                                        return (
+                                                            <Tooltip title={text} arrow placement="top">
+                                                                <Typography sx={{ fontSize: 10, color: "text.secondary", mt: "1px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontWeight: 400, cursor: "help" }}>
+                                                                    {text}
+                                                                </Typography>
+                                                            </Tooltip>
+                                                        );
+                                                    })()}
                                                 </Box>
                                             ))}
                                         </Box>
@@ -2157,13 +2494,14 @@ const ModelsBenchmarks = () => {
                     <Collapse in={explainerOpen} timeout="auto" unmountOnExit>
                     <Box component="dl" sx={{ m: 0, mt: 1.5, display: "grid", gridTemplateColumns: "150px 1fr", gap: "7px 16px", fontSize: 13, "& dt": { fontWeight: 700, whiteSpace: "nowrap" }, "& dd": { m: 0, color: "text.secondary", lineHeight: 1.45 } }}>
                         <dt>rows</dt><dd>Each row is one <i>exact</i> serving setup — model, quant, KV cache precision, slots, MTP, vision. Two machines share a row only when they ran the identical config; the same model appears more than once when the boxes serve it differently.</dd>
-                        <dt>tok/s</dt><dd>How fast an answer gets typed out for one person at that prompt depth. Higher is better — ≥{RAG_GREEN} feels instant, {RAG_AMBER}–{RAG_GREEN} is usable, below {RAG_AMBER} you&#39;ll notice the wait.</dd>
-                        <dt>prefill</dt><dd>How fast the machine <i>reads</i> your input before it starts answering. A big document hits this first — thousands means a huge file loads in a blink; double digits means minutes. Banded on its own scale: ≥{PREFILL_GREEN.toLocaleString()} reads a whole repo in about half a minute, {PREFILL_AMBER.toLocaleString()}–{PREFILL_GREEN.toLocaleString()} takes about a minute, below {PREFILL_AMBER.toLocaleString()} is minutes of waiting before the first token.</dd>
+                        <dt>tok/s</dt><dd>How fast an answer gets typed out for one person at that prompt depth. Higher is better — ≥{bands.genGreen} feels instant, {bands.genAmber}–{bands.genGreen} is usable, below {bands.genAmber} you&#39;ll notice the wait.</dd>
+                        <dt>prefill</dt><dd>How fast the machine <i>reads</i> your input before it starts answering. A big document hits this first — thousands means a huge file loads in a blink; double digits means minutes. Banded on its own scale: ≥{bands.prefillGreen.toLocaleString()} reads a whole repo in about half a minute, {bands.prefillAmber.toLocaleString()}–{bands.prefillGreen.toLocaleString()} takes about a minute, below {bands.prefillAmber.toLocaleString()} is minutes of waiting before the first token.</dd>
                         <dt>4K … 256K</dt><dd>The prompt depth that earned the figure — one cold request of that many tokens (cut from a frozen docs corpus), the prefill of all of it, then 128 generated tokens at that depth. The same depths the published tables use, so a cell here reads against a cell out there. Every rung is a band of two columns; the gear above the matrix hides the ones you are not reading.</dd>
                         <dt>depth</dt><dd>Why the 128K figure is lower than 4K on the same setup. To write each new word the model re-reads a note it kept for every earlier token (that is what attention is), so 70K tokens in it re-reads 70K notes per word. More notes, slower words. The size of the prompt is the depth.</dd>
-                        <dt>KV</dt><dd>The format those notes are stored in. <i>f16</i> is the form the GPU computes with; <i>q8_0</i> is compressed to half the space, which is what lets a 256K window fit a card, but every read has to unpack it first, and that unpacking is work that grows with depth. On this engine build the unpacking also sends attention down a slower kernel, so q8_0 costs ~10% at depth on a single card and ~30% on a three-card split. Choose it for fit, never for speed, and re-measure after an engine upgrade.</dd>
-                        <dt>4K streams each</dt><dd>Several 4K-token prompts at once (four unless the cell says otherwise; a 1-slot setup reads n/a): four people (or four coding agents) ask at the same time — this is how fast <i>each one</i> sees their answer being typed.</dd>
-                        <dt>4K streams total</dt><dd>All the answers added up: the machine&#39;s total output per second under that load. A total well <i>above</i> the single-person tok/s means the box truly works in parallel. A total <i>below</i> it means requests are queuing — each answer types fast when its turn comes, but everyone spends time standing in line. A 1-slot row&#39;s total wears a QUEUES tag for exactly this reason.</dd>
+                        <dt>KV</dt><dd>The format those notes are stored in. <i>f16</i> is the form the GPU computes with; <i>q8_0</i> is compressed to half the space, which is what lets a 256K window fit a card, but every read has to unpack it first, and that unpacking is work that grows with depth. On this engine build the unpacking also sends attention down a slower kernel, so q8_0 costs ~10% at depth on a single card and ~30% on a three-card split. Choose it for fit, never for speed, and re-measure after an engine upgrade. Other engines state their own: <i>fp8</i>, <i>fp8_ds_mla</i>, <i>nvfp4_ds_mla</i> (vLLM), <i>bf16</i> (TensorFold). <b>native</b> means the engine was given no KV choice at all and uses the model&#39;s own layout — DeepSeek-V4.1&#39;s build stores the MLA latent cache the checkpoint defines. It is <i>not</i> f16, and it is not a precision anyone chose: do not compare it with the f16/q8_0 rows as though it were.</dd>
+                        <dt>think</dt><dd><i>on</i> = thinking enabled and the run sent <b>no effort level</b>, so the server&#39;s default applied; <i>off</i> = disabled; or the effort itself (<i>low</i>, <i>medium</i>, <i>high</i>, <i>max</i>) when the launch or the request stated one. A serving card&#39;s think chip is a different fact: it is what clients ask for per request — a coding agent at high, a chat client at low — so a card reading <i>high</i> over rows reading <i>on</i> is not a contradiction; the rows measured the server&#39;s default.</dd>
+                        <dt>streams each</dt><dd>Several prompts at once (the cell names its own depth and N, e.g. <i>32k ×4</i>; four unless the cell says otherwise; a 1-slot setup reads n/a): several people — or several coding agents — ask at the same time, and this is how fast <i>each one</i> sees their answer being typed. v5 drives the run at tg1024, at the deepest depth the window fits, long enough that the streams really decode together.</dd>
+                        <dt>streams total</dt><dd>All the answers added up: the machine&#39;s total output per second under that load. A total well <i>above</i> the single-person tok/s means the box truly works in parallel. A total <i>below</i> it means requests are queuing — each answer types fast when its turn comes, but everyone spends time standing in line. A 1-slot row&#39;s total wears a QUEUES tag for exactly this reason. <b>An amber pair with <i>each</i> above <i>total</i> is not a speed:</b> it is a run whose streams barely overlapped (a short decode window against a serialized prefill queue), so <i>each</i> reads near-solo speed and <i>total</i> is the honest figure for concurrent use — hover it for the warning.</dd>
                         <dt>mtp / vision</dt><dd>Tri-state: ✓ on in this setup · <Box component="span" sx={{ color: "error.main" }}>✕</Box> the weights support it but this setup runs without it (a downgrade) · — the weights don&#39;t have it, so nothing is lost. Support comes from the catalog&#39;s traits.</dd>
                         <dt>watts</dt><dd>Average GPU power draw over the 32K request (4K when the window stops short) — what the speed costs at the wall.</dd>
                         <dt>score</dt><dd>A <i>cited</i> third-party coding eval — whichever benchmark the <b>Score column</b> picker names, and only that one: a model that doesn&#39;t publish it stays blank rather than borrowing a number from a different scale (SWE-bench Pro is a <i>harder</i> set than Verified, so mixing them inverts the ranking). It describes the full-precision checkpoint, not the quant a box serves; the source and scaffold ride the tooltip. Never compare it against the measured columns — it answers &#39;how smart&#39;, they answer &#39;how fast here&#39;.</dd>
@@ -2287,7 +2625,7 @@ const ModelsBenchmarks = () => {
                     <AccordionSummary expandIcon={<ExpandMoreIcon />} sx={ACCORDION_SUMMARY_SX}>
                         <Box sx={ACCORDION_HEADER_BOX_SX}>
                             <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
-                                {suiteLabel(activeSuite)} ({intel.rows.length} model{intel.rows.length === 1 ? "" : "s"})
+                                {intel.meta.name} ({intel.rows.length} model{intel.rows.length === 1 ? "" : "s"})
                             </Typography>
                             {/* Same toggle, same meaning, as the speed matrix - the two
                                 tabs must never mean different things by the same word. */}
@@ -2327,7 +2665,7 @@ const ModelsBenchmarks = () => {
                     <AccordionDetails sx={{ p: 0 }}>
                         <Box sx={{ px: 2.5, pb: 1.5 }}>
                             <Typography sx={{ fontSize: 11.5, color: "text.secondary" }}>
-                                Checked <strong>mechanically</strong> — no model grades another.
+                                {intel.meta.description && <>{intel.meta.description}</>}
                                 {intel.unit === "%" && <>
                                     <Box component="span" sx={{ color: "success.main", fontWeight: 700 }}> green ≥90</Box>
                                     <Box component="span" sx={{ color: "warning.main", fontWeight: 700 }}> · amber 70–90</Box>
@@ -2373,14 +2711,16 @@ const ModelsBenchmarks = () => {
                                                     sx={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", borderLeft: 1, borderColor: "divider" }}>OVERALL</TableCell>,
                                                 ...intel.tiers.map(t => (
                                                     <TableCell key={`${m}-${t}`} align="right"
+                                                        title={columnOf(intel.meta, t).description ?? undefined}
                                                         sx={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", whiteSpace: "nowrap" }}>
-                                                        {tierLabel(t).toUpperCase()}
+                                                        {columnOf(intel.meta, t).label.toUpperCase()}
                                                     </TableCell>
                                                 )),
                                             ])
                                             : [
                                                 sortHead("overall", "OVERALL"),
-                                                ...intel.tiers.map(t => sortHead(t, tierLabel(t).toUpperCase())),
+                                                ...intel.tiers.map(t => sortHead(t, columnOf(intel.meta, t).label.toUpperCase(),
+                                                    "right", columnOf(intel.meta, t).description)),
                                             ]}
                                     </TableRow>
                                 </TableHead>
@@ -2399,6 +2739,7 @@ const ModelsBenchmarks = () => {
                                                 {/* Setup always; WHERE it ran only when the machine is not an axis. */}
                                                 <Typography sx={{ fontSize: 10.5, color: "text.disabled" }}>
                                                     {[r.quant, r.ctxK ? `${r.ctxK}K` : null,
+                                                      r.kv ? `kv ${r.kv}` : null, r.thinking ? `thinking ${r.thinking}` : null, r.engine,
                                                       intel.display === "matrix" ? null : (r.machine ?? "cloud API"),
                                                       `${r.runs.length} run${r.runs.length === 1 ? "" : "s"}`]
                                                         .filter(Boolean).join(" · ")}
@@ -2413,14 +2754,14 @@ const ModelsBenchmarks = () => {
                                                                 : <Box component="span" sx={{ color: "text.disabled" }}>—</Box>}
                                                         </TableCell>,
                                                         ...intel.tiers.map(t => (
-                                                            <TableCell key={`${m}-${t}`} align="right">{scoreCell(cs?.get(t))}</TableCell>
+                                                            <TableCell key={`${m}-${t}`} align="right">{scoreCell(t, cs?.get(t))}</TableCell>
                                                         )),
                                                     ];
                                                 })
                                                 : [
                                                     <TableCell key="o" align="right">{overallCell(r.overall, r.ranTiers, r.partial)}</TableCell>,
                                                     ...intel.tiers.map(t => (
-                                                        <TableCell key={t} align="right">{scoreCell(r.cells.get(t))}</TableCell>
+                                                        <TableCell key={t} align="right">{scoreCell(t, r.cells.get(t))}</TableCell>
                                                     )),
                                                 ]}
                                         </TableRow>
@@ -2439,7 +2780,7 @@ const ModelsBenchmarks = () => {
                                                                     <TableCell sx={{ fontSize: 10.5, fontWeight: 700 }}>WHERE</TableCell>
                                                                     {intel.tiers.map(t => (
                                                                         <TableCell key={t} align="right" sx={{ fontSize: 10.5, fontWeight: 700, whiteSpace: "nowrap" }}>
-                                                                            {tierLabel(t).toUpperCase()}
+                                                                            {columnOf(intel.meta, t).label.toUpperCase()}
                                                                         </TableCell>
                                                                     ))}
                                                                     <TableCell align="right" sx={{ fontSize: 10.5, fontWeight: 700 }}>DELETE</TableCell>
@@ -2462,8 +2803,8 @@ const ModelsBenchmarks = () => {
                                                                                     <TableCell key={t} align="right" sx={{ fontSize: 12 }}>
                                                                                         {v == null
                                                                                             ? <Box component="span" sx={{ color: "text.disabled" }}>—</Box>
-                                                                                            : <Box component="span" sx={{ fontWeight: 600, color: intel.unit === "%" ? evalColor(v) : "text.primary" }}>
-                                                                                                  {v.toFixed(1)}{intel.unit === "%" ? "%" : ` ${intel.unit}`}
+                                                                                            : <Box component="span" sx={{ fontWeight: 600, color: unitOf_(t) === "%" ? evalColor(v) : "text.primary" }}>
+                                                                                                  {fmtVal(v, unitOf_(t))}
                                                                                               </Box>}
                                                                                     </TableCell>
                                                                                 );
@@ -2498,7 +2839,7 @@ const ModelsBenchmarks = () => {
                                                                                     {[...run.fails.entries()].map(([t, fs]) => (
                                                                                         <Box key={t} sx={{ mb: 0.25 }}>
                                                                                             <Box component="span" sx={{ fontSize: 11, fontWeight: 700, color: "error.main", mr: 1 }}>
-                                                                                                {tierLabel(t)} failed:
+                                                                                                {columnOf(intel.meta, t).label} failed:
                                                                                             </Box>
                                                                                             {fs.map((f, n) => (
                                                                                                 <Box component="span" key={f.case} sx={{ fontSize: 11, color: "text.secondary" }}>

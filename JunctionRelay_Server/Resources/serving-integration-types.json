@@ -1,0 +1,42 @@
+[
+  {
+    "id": "opencode",
+    "name": "OpenCode",
+    "category": "coding",
+    "defaultPoke": "none",
+    "uses": ["baseUrl", "servedId", "contextTokens", "maxTokens", "vision", "model", "quant", "slots"],
+    "setup": "Install the plugin from `Integrations/opencode/` on the machine that runs OpenCode and set its options: this server's URL, a key file holding the Integration key (Settings → Local MCP → Integration key: read-only, it reads what each model server is serving and reports what was applied; give it this key, not the Local MCP key), and the aliases to bind. Name this integration as the plugin reports itself (`<hostname> - OpenCode` unless set). Delivery **none**: the plugin re-reads the contract every `refreshMinutes` (set it to `1`; one GET a minute is cheap)."
+  },
+  {
+    "id": "open-webui",
+    "name": "Open WebUI",
+    "category": "chat",
+    "defaultPoke": "none",
+    "uses": ["baseUrl", "servedId", "contextTokens", "maxTokens", "vision", "model", "quant", "slots"],
+    "setup": "In Open WebUI: Admin Panel → Functions → New, paste `Integrations/open-webui/junctionrelay_serving.py`, set its valves (this server's URL, the Integration key from Settings → Local MCP → Integration key (read-only: it reads what each model server is serving and reports what was applied; give it this key, not the Local MCP key), the aliases, and `INTEGRATION_NAME` = this integration's name) and switch it on. It reads the contract on every model list and message, so delivery is **none**."
+  },
+  {
+    "id": "openclaw",
+    "name": "OpenClaw",
+    "category": "agent",
+    "defaultPoke": "none",
+    "uses": ["baseUrl", "servedId", "contextTokens", "maxTokens", "vision"],
+    "setup": "OpenClaw has no plugin here: run your own true-up on its machine (read `GET /api/serving/<alias>`, write its provider entry, report to `/applied`). `Serving Examples/integrations/true-up.example.sh` shows the shape. Delivery **none**: run it on a timer (every minute is cheap; it writes nothing when nothing changed)."
+  },
+  {
+    "id": "clankershift-clanker",
+    "name": "ClankerShift Clanker",
+    "category": "agent",
+    "defaultPoke": "webhook",
+    "uses": ["baseUrl", "servedId", "contextTokens", "model", "vision", "slots"],
+    "setup": "On the Clanker, set the contract URL (`http://<this server>:7180/api/serving/<alias>`), the Integration key from Settings → Local MCP → Integration key (read-only: it reads what each model server is serving and reports what was applied; a secret file, never the env file; give it this key, not the Local MCP key) and the name it reports as - the same as this integration's name. It re-reads every 10 minutes on its own (delivery **none**); delivery **webhook** `http://<clanker>:<port>/true-up` (the host must be on this server's `JR_SERVING_WEBHOOK_HOSTS`) makes it re-read at once, and the push carries `Authorization: Bearer <the Integration key>` so it can check the push came from this server. It applies a change only between jobs, and `slots` is a ceiling: its own slot setting is never raised."
+  },
+  {
+    "id": "custom",
+    "name": "Custom",
+    "category": "other",
+    "defaultPoke": "none",
+    "uses": [],
+    "setup": "Write your own true-up: read `GET /api/serving/<alias>` with the Integration key (Settings → Local MCP → Integration key: read-only, it reads what each model server is serving and reports what was applied; give your script this key, not the Local MCP key), write whatever your app calls a model provider, write nothing when nothing changed, and POST the `contractVersion` you applied to `/api/serving/<alias>/applied` as `{\"integration\":\"<this name>\",\"contractVersion\":\"...\"}`. `Serving Examples/integrations/true-up.example.sh` is one example."
+  }
+]

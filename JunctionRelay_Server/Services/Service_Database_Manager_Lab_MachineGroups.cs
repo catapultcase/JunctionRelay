@@ -52,8 +52,8 @@ namespace JunctionRelayServer.Services
             group.UpdatedAt = DateTime.UtcNow;
 
             const string sql = @"
-                INSERT INTO Lab_MachineGroups (Name, Field, RolesJson, SortOrder, CreatedAt, UpdatedAt)
-                VALUES (@Name, @Field, @RolesJson, @SortOrder, @CreatedAt, @UpdatedAt);
+                INSERT INTO Lab_MachineGroups (Name, Field, RolesJson, SortOrder, AppliesTo, CreatedAt, UpdatedAt)
+                VALUES (@Name, @Field, @RolesJson, @SortOrder, @AppliesTo, @CreatedAt, @UpdatedAt);
                 SELECT last_insert_rowid();";
 
             return await _db.ExecuteScalarAsync<int>(sql, group);
@@ -66,6 +66,7 @@ namespace JunctionRelayServer.Services
                     Name = @Name,
                     Field = @Field,
                     RolesJson = @RolesJson,
+                    AppliesTo = @AppliesTo,
                     UpdatedAt = @UpdatedAt
                 WHERE Id = @Id";
 

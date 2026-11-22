@@ -63,8 +63,9 @@ namespace JunctionRelayServer.Services
         public static bool Enabled => Roots().Count > 0;
 
         /*
-         * ⛔ THE ONE SECURITY CHECK. Every path reaching the filesystem goes through here.
-         * GetFullPath resolves ../ first, so a traversal cannot climb out of a root.
+         * Lexical root check. GetFullPath resolves ../ first, so a traversal cannot climb
+         * out of a root, but a symlink can. Every path that will actually be opened must
+         * also go through RealPath / ResolveServableFile below.
          */
         public static bool IsInsideARoot(string path)
         {
@@ -82,6 +83,115 @@ namespace JunctionRelayServer.Services
                     full + Path.DirectorySeparatorChar == r) return true;
             }
             return false;
+        }
+
+        /*
+         * ⛔ THE WRITE-TIME CHECK for PUT api/docs/sites - stricter than IsInsideARoot.
+         *
+         * A site may only be pointed at a folder that:
+         *   - is given as a fully qualified path,
+         *   - has no '..' segment at all (even one that would collapse back inside a root),
+         *   - exists as a directory, and
+         *   - still sits under a root once every symlink in it (and in the root) is resolved.
+         * IsInsideARoot is purely lexical, so a symlink inside a root pointing at /etc would
+         * pass it; this does not.
+         */
+        public static bool TryValidateSitePath(string? path, out string? error) =>
+            TryValidateSitePath(path, Roots(), out error);
+
+        public static bool TryValidateSitePath(string? path, IEnumerable<string> roots, out string? error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(path)) { error = "empty path"; return false; }
+            if (path.IndexOf('\0') >= 0) { error = "invalid path"; return false; }
+            if (path.Split('/', '\\').Any(seg => seg == "..")) { error = "'..' is not allowed"; return false; }
+            if (!Path.IsPathFullyQualified(path)) { error = "path must be absolute"; return false; }
+
+            var real = RealPath(path);
+            if (real is null || !Directory.Exists(real)) { error = "not an existing folder"; return false; }
+
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var root in roots)
+            {
+                if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) continue;
+                var realRoot = RealPath(root);
+                if (realRoot is null) continue;
+
+                var r = realRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                var f = real.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (f.StartsWith(r, comparison)) return true;
+            }
+
+            error = "resolves outside the allowed roots";
+            return false;
+        }
+
+        // Full path with every symlink component resolved (like realpath(3)); null on a loop or error.
+        internal static string? RealPath(string path)
+        {
+            try
+            {
+                var full = Path.GetFullPath(path);
+                for (var hops = 0; hops < 40; hops++)
+                {
+                    var root = Path.GetPathRoot(full)!;
+                    var parts = full[root.Length..].Split(
+                        new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                        StringSplitOptions.RemoveEmptyEntries);
+
+                    var current = root;
+                    var relinked = false;
+                    for (var i = 0; i < parts.Length; i++)
+                    {
+                        var next = Path.Combine(current, parts[i]);
+                        var target = new FileInfo(next).LinkTarget;
+                        if (target is not null)
+                        {
+                            // Relative targets are relative to the link's (already real) folder.
+                            var resolved = Path.GetFullPath(target, current);
+                            full = Path.GetFullPath(Path.Combine(new[] { resolved }.Concat(parts.Skip(i + 1)).ToArray()));
+                            relinked = true;
+                            break;
+                        }
+                        current = next;
+                    }
+                    if (!relinked) return current;
+                }
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /*
+         * ⛔ THE READ-TIME SYMLINK CHECK. Resolve both the site folder and the requested
+         * file, then require the file to sit under the site (with a trailing separator,
+         * so /docs/site2 does not match /docs/site) and under a resolved LAB_DOCS_ROOTS
+         * root. Returns null for a loop, an error, or any escape.
+         */
+        public static string? ResolveServableFile(string sitePath, string candidate)
+        {
+            var realSite = RealPath(sitePath);
+            var realFile = RealPath(candidate);
+            if (realSite is null || realFile is null) return null;
+
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+            var sitePrefix = realSite.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!realFile.StartsWith(sitePrefix, comparison)) return null;
+
+            foreach (var root in Roots())
+            {
+                var realRoot = RealPath(root);
+                if (realRoot is null) continue;
+
+                var rootPrefix = realRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (realFile.StartsWith(rootPrefix, comparison)) return realFile;
+            }
+
+            return null;
         }
 
         /// <summary>Candidate folders under the roots - anything containing index.html.</summary>
@@ -124,7 +234,7 @@ namespace JunctionRelayServer.Services
             var stored = await StoredAsync();
 
             var sites = stored.Count > 0
-                ? stored.Where(s => IsInsideARoot(s.Path))
+                ? stored.Where(s => TryValidateSitePath(s.Path, out _))
                         .Select(s => new DocsSite(Slug(s.Name), s.Name, Path.GetFullPath(s.Path), false))
                 : Candidates().Select(p => new DocsSite(Slug(new DirectoryInfo(p).Name),
                                                         new DirectoryInfo(p).Name, p, true));
@@ -144,7 +254,7 @@ namespace JunctionRelayServer.Services
             // ⛔ Refuse anything outside the roots at WRITE time as well as read time, so a
             // bad entry can never be persisted and quietly retried later.
             var clean = sites
-                .Where(s => !string.IsNullOrWhiteSpace(s.Name) && IsInsideARoot(s.Path))
+                .Where(s => !string.IsNullOrWhiteSpace(s.Name) && TryValidateSitePath(s.Path, out _))
                 .Select(s => new StoredSite(s.Name.Trim(), Path.GetFullPath(s.Path)))
                 .ToList();
 

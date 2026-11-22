@@ -50,6 +50,11 @@ namespace JunctionRelayServer.Interfaces
         Task<IActionResult> HandleCallbackAsync(string code, string state, HttpContext httpContext);
         Task<IActionResult> GetUserInfoAsync(string? authHeader);
         Task<IActionResult> ValidateTokenAsync(string? authHeader);
+        /// <summary>
+        /// Validates a cloud bearer token and returns the validated user id only when it equals
+        /// this server's stored owner id; returns null otherwise (including on any validation error).
+        /// </summary>
+        Task<string?> ValidateOwnerTokenAsync(string? authHeader);
         Task<IActionResult> LogoutAsync(HttpContext httpContext);
         Task<IActionResult> GetAuthStatusAsync(string? authHeader);
         Task<IActionResult> GetDevicesAsync(string? authHeader);

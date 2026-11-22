@@ -34,8 +34,15 @@ namespace JunctionRelayServer.Models
         // ⛔ THE MODEL, NOT A SERVING ID: 'qwen3.8-27b', never 'qwen3.8-27b-128k-mtp'.
         // A catalog entry is a CHECKPOINT we own, and quant, window, KV and MTP are
         // ways of RUNNING it that belong to the serving map and to a benchmark's
-        // own fields. models_add_model rejects a name carrying such a suffix.
+        // own fields. A name carrying such a suffix is rejected when a folder becomes a model.
         public string Name { get; set; } = string.Empty;
+
+        // ⛔ THE IDENTITY: the model's Hugging Face id ('Qwen/Qwen3.8-Flash-Next'). A storage
+        // refresh resolves each folder's source repo to it through the HF API (a quant's
+        // 'quantized' link leads up to its model; a fine-tune is its own model), creates
+        // the entry when none has it, and every benchmark, serving row, score and verdict
+        // carries it - so deleting and re-creating an entry never loses its history.
+        public string? HfId { get; set; }
 
         // Family/architecture: 'Qwen3.8', 'Llama-4', 'whisper-large-v3'.
         public string? Family { get; set; }
@@ -84,16 +91,22 @@ namespace JunctionRelayServer.Models
         // JSON array of the traits that decide a choice: ["vision","experts in RAM","mtp"].
         public string? TraitsJson { get; set; }
 
-        // Where the weights live (share path, host folder). Stays local — excluded
-        // from cloud sync as storage topology.
-        public string? StorageLocation { get; set; }
+        // Where the weights live is NOT a column: Models_Storage_Folders, measured by a
+        // refresh of the storage locations, says which location holds which folder.
+
+        // Runs on: the Lab machines this model runs on, as a JSON array of
+        // Lab_Machines.Id - [3,7]. ENTERED (web UI or models_update_model), never
+        // derived from the benchmark ledger: a measured run is not where a model
+        // lives. Soft refs, no foreign key, same as the serving map's MachineId.
+        public string? RunsOnJson { get; set; }
 
         // The workload class this model serves: 'Agentic Coding', 'General AI',
         // 'Vision', 'Utility'... Free text, not an enum - a new use case must not
         // need a schema change. Drives the Benchmarks browser's table grouping.
         public string? Category { get; set; }
 
-        // active | archived | superseded
+        // active | superseded. No 'archived': an entry whose weights are gone is deleted (by hand,
+        // or by a full refresh that finds no folder for it), never kept as a status.
         public string Status { get; set; } = "active";
 
         // Self-ref: the catalog entry that replaced this one. The chain answers

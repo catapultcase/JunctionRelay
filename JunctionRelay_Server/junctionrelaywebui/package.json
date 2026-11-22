@@ -48,6 +48,7 @@
     "postinstall": "node scripts/postinstall.js",
     "start": "react-app-rewired start",
     "build": "react-app-rewired build",
+    "postbuild": "tsc -p tsconfig.engine.json",
     "test": "react-app-rewired test",
     "eject": "react-scripts eject"
   },

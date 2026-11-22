@@ -26,7 +26,6 @@ import {
 } from "@mui/material";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import KeyboardArrowRightIcon from "@mui/icons-material/KeyboardArrowRight";
-import AddIcon from "@mui/icons-material/Add";
 import SettingsIcon from "@mui/icons-material/Settings";
 import {
     ACCORDION_HEADER_BOX_SX, ACCORDION_SUMMARY_SX, ACCORDION_CONTROLS_SX,
@@ -38,9 +37,11 @@ import ColumnFilterButton, {
 } from "../../components/Lab_Column_Filter";
 import { usePageTitle } from "../../hooks/usePageTitle";
 import {
-    ModelsBenchmark, ModelsCatalogEntry, ModelsReferenceScore, fetchMachineNames,
-    machineLabel,
+    ModelsCatalogEntry, ModelsReferenceScore, ModelsStorageFolder, ModelsStorageLocation, fetchMachineNames,
 } from "./modelsTypes";
+import StorageLocationsDialog, { gb } from "./StorageLocationsDialog";
+import FolderIcon from "@mui/icons-material/Folder";
+import RefreshIcon from "@mui/icons-material/Refresh";
 import {
     readRefPref, refLabel, refMetricsPresent, refScoresFor, usePersistedTableState, writeRefPref
 } from "./benchmarkContract";
@@ -48,18 +49,21 @@ import {
 // THE MODELS WE OWN - one row per checkpoint+quant actually held (archive or
 // a box's local disk), MEASURED sizes, cited scores. Serving facts (windows,
 // KV precision, slots) live on the Serving tab and in benchmark configJson,
-// not here. "Runs on" is evidence, not speculation: a machine appears only
-// when the ledger holds measured rows for the model there. House table
+// not here. "Runs on" is ENTERED (here or models_update_model) as Lab machine
+// ids on the entry - never derived from the benchmark ledger. House table
 // treatment: column picker (shared hook), per-column funnels, sortable
 // headers - the lab/Machines conventions.
 
-const STATUSES = ["active", "archived", "superseded"] as const;
+const STATUSES = ["active", "superseded"] as const;
 
-const STORAGE_KEY_CATALOG_COLUMNS = "models_catalog_visible_columns";
+// v3 (0.9.0.253): Size (GB), the typed size, is gone - On disk (measured) is the only size.
+const STORAGE_KEY_CATALOG_COLUMNS = "models_catalog_visible_columns_v3";
 const STORAGE_KEY_CATALOG_SORT = "models_catalog_sort";
 const STORAGE_KEY_CATALOG_FILTERS = "models_catalog_filters";
 const CATALOG_COLUMNS: ColumnDefinition<string>[] = [
+    { field: "location", label: "Location", align: "left", sortable: true },
     { field: "name", label: "Name", align: "left", sortable: true },
+    { field: "hf", label: "Hugging Face", align: "left", sortable: true },
     { field: "family", label: "Family", align: "left", sortable: true },
     { field: "params", label: "Params", align: "right", sortable: true },
     { field: "arch", label: "Architecture", align: "left", sortable: true },
@@ -67,10 +71,10 @@ const CATALOG_COLUMNS: ColumnDefinition<string>[] = [
     { field: "released", label: "Released", align: "left", sortable: true },
     { field: "quant", label: "Quant", align: "left", sortable: true },
     { field: "context", label: "Native ctx", align: "right", sortable: true },
-    { field: "gb", label: "Size (GB)", align: "right", sortable: true },
+    { field: "censored", label: "Censored", align: "left", sortable: true },
     { field: "score", label: "Score", align: "right", sortable: true },
     { field: "runs", label: "Runs on", align: "left", sortable: true },
-    { field: "storage", label: "Storage", align: "left", sortable: true, defaultHidden: true },
+    { field: "disk", label: "On disk (GB)", align: "right", sortable: true },
     { field: "category", label: "Category", align: "left", sortable: true, defaultHidden: true },
     { field: "traits", label: "Traits", align: "left", sortable: true, defaultHidden: true },
     { field: "status", label: "Status", align: "left", sortable: true, defaultHidden: true },
@@ -89,7 +93,11 @@ interface EditState {
     kvCachePrecision: string;
     sizeGb: string;
     traitsJson: string;
-    storageLocation: string;
+    runsOn: number[];     // Lab machine ids
+    hfId: string;         // the identity - Hugging Face id of the model
+    // Never edited: the storage refresh DERIVES the quant list, summary and size from the folders
+    // (quant, size, MTP read from the files). Carried through because the PUT replaces every column.
+    quantsJson: string | null;
     category: string;
     status: string;
     supersededById: string;
@@ -98,8 +106,15 @@ interface EditState {
 
 const emptyEdit: EditState = {
     id: null, name: "", family: "", paramsB: "", architecture: "", activeParamsB: "", releaseDate: "", quant: "", contextLength: "",
-    kvCachePrecision: "", sizeGb: "", traitsJson: "", storageLocation: "",
+    kvCachePrecision: "", sizeGb: "", traitsJson: "", runsOn: [], hfId: "", quantsJson: null,
     category: "", status: "active", supersededById: "", notes: ""
+};
+
+const runsOnIds = (json: string | null): number[] => {
+    try {
+        const ids = JSON.parse(json ?? "[]");
+        return Array.isArray(ids) ? ids.filter((id): id is number => typeof id === "number") : [];
+    } catch { return []; }
 };
 
 const statusColor = (status: string): "success" | "default" | "warning" =>
@@ -143,8 +158,32 @@ const ModelsCatalog = () => {
     useEffect(() => {
         localStorage.setItem("models_catalog_expanded", JSON.stringify(tableExpanded));
     }, [tableExpanded]);
-    const [benchmarks, setBenchmarks] = useState<ModelsBenchmark[]>([]);
     const [machines, setMachines] = useState<Map<number, string>>(new Map());
+    // Location column: the folders the last storage refresh measured, per location.
+    const [locations, setLocations] = useState<ModelsStorageLocation[]>([]);
+    const [folders, setFolders] = useState<ModelsStorageFolder[]>([]);
+    const [locationsOpen, setLocationsOpen] = useState(false);
+    // Refresh from the main view: re-measure every location, then reload.
+    const [refreshing, setRefreshing] = useState(false);
+    const [refreshNote, setRefreshNote] = useState<string | null>(null);
+    const refreshStorage = async () => {
+        setRefreshing(true);
+        try {
+            const res = await fetch("/api/models/storage/refresh", { method: "POST" });
+            if (!res.ok) throw new Error(await res.text());
+            const results: { name: string; folders: number; created: number; noSource: number; unmatched: number; error: string | null }[] = await res.json();
+            setRefreshNote(results.map(r => r.error ? `${r.name}: ${r.error}`
+                : `${r.name}: ${r.folders} folders` + (r.created ? `, ${r.created} new` : "")
+                  + (r.noSource ? `, ${r.noSource} without a source` : "") + (r.unmatched ? `, ${r.unmatched} unmatched` : "")).join(" · "));
+            await load();
+        } catch (e) {
+            setRefreshNote(e instanceof Error ? e.message : "Refresh failed");
+        } finally {
+            setRefreshing(false);
+        }
+    };
+    // Group by location: one section per location (Hot, Replaceable, Cold...), remembered.
+    const [groupByLocation, setGroupByLocation] = usePersistedTableState<boolean>("models_catalog_group_location", false);
     const {
         visibleColumns, orderedColumns, hiddenColumns,
         toggleColumn, moveColumn, resetToDefault,
@@ -158,10 +197,12 @@ const ModelsCatalog = () => {
             // checkpoint (their own table; an older server just lacks them).
             const scoresRes = await fetch("/api/models/reference-scores");
             if (scoresRes.ok) setRefScores(await scoresRes.json());
-            // "Runs on" evidence: measured ledger rows per (machine, model).
-            const benchRes = await fetch("/api/models/benchmarks/recent?limit=20000");
-            if (benchRes.ok) setBenchmarks(await benchRes.json());
+            // Lab machine names - the Runs on column and its picker.
             setMachines(await fetchMachineNames());
+            const [locRes, folderRes] = await Promise.all([
+                fetch("/api/models/storage/locations"), fetch("/api/models/storage/folders")]);
+            if (locRes.ok) setLocations(await locRes.json());
+            if (folderRes.ok) setFolders(await folderRes.json());
             if (!res.ok) throw new Error(await res.text());
             setEntries(await res.json());
             setError(null);
@@ -192,7 +233,9 @@ const ModelsCatalog = () => {
             kvCachePrecision: entry.kvCachePrecision ?? "",
             sizeGb: entry.sizeGb?.toString() ?? "",
             traitsJson: entry.traitsJson ?? "",
-            storageLocation: entry.storageLocation ?? "",
+            runsOn: runsOnIds(entry.runsOnJson),
+            hfId: entry.hfId ?? "",
+            quantsJson: entry.quantsJson,
             category: entry.category ?? "",
             status: entry.status,
             supersededById: entry.supersededById?.toString() ?? "",
@@ -217,16 +260,18 @@ const ModelsCatalog = () => {
                 kvCachePrecision: edit.kvCachePrecision || null,
                 sizeGb: edit.sizeGb ? Number(edit.sizeGb) : null,
                 traitsJson: edit.traitsJson || null,
-                storageLocation: edit.storageLocation || null,
+                runsOnJson: edit.runsOn.length ? JSON.stringify([...edit.runsOn].sort((a, b) => a - b)) : null,
+                quantsJson: edit.quantsJson,
+                hfId: edit.hfId.trim() || null,
                 category: edit.category || null,
                 status: edit.status,
                 supersededById: edit.supersededById ? Number(edit.supersededById) : null,
                 notes: edit.notes || null
             };
             const res = await fetch(
-                edit.id === null ? "/api/models/catalog" : `/api/models/catalog/${edit.id}`,
+                `/api/models/catalog/${edit.id}`,
                 {
-                    method: edit.id === null ? "POST" : "PUT",
+                    method: "PUT",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(body)
                 });
@@ -254,23 +299,58 @@ const ModelsCatalog = () => {
     );
 
     const scoreOf = (id: number) => refMetric ? refScoresFor(refScores, refMetric).get(id)?.value : undefined;
-    // Runs on: EVIDENCE ONLY - machines the ledger holds measured rows for.
-    const runsOn = (id: number): string => {
-        const names = new Set<string>();
-        for (const b of benchmarks)
-            if (b.modelId === id && b.machineId != null)
-                names.add(machineLabel(machines, b));
-        return [...names].sort().join(" · ") || "—";
+    // Location: where the last storage refresh found this model's folders, in the
+    // locations' own order. On disk: their measured size - only in the locations the
+    // Location filter picked, so filtering to Hot totals what is IN Hot.
+    const locOrder = new Map(locations.map((l, i) => [l.id, i]));
+    const locName = new Map(locations.map(l => [l.id, l.name]));
+    const foldersOf = (e: ModelsCatalogEntry) => folders.filter(f => f.modelId === e.id && locName.has(f.locationId));
+    const locationsOf = (e: ModelsCatalogEntry): string[] =>
+        [...new Set(foldersOf(e).sort((a, b) => locOrder.get(a.locationId)! - locOrder.get(b.locationId)!)
+            .map(f => locName.get(f.locationId)!))];
+    const pickedLocations = (filters["location"] ?? []).filter(v => v !== BLANK);
+    const diskGbOf = (e: ModelsCatalogEntry): number | null => {
+        const mine = foldersOf(e).filter(f => !pickedLocations.length || pickedLocations.includes(locName.get(f.locationId)!));
+        return mine.length ? gb(mine.reduce((s, f) => s + f.sizeBytes, 0)) : null;
     };
+    // A model in Hot and Replaceable passes a Hot filter: the filter matches ANY of its
+    // locations, not the joined cell text.
+    const passesLocation = (e: ModelsCatalogEntry): boolean => {
+        const picked = filters["location"] ?? [];
+        if (!picked.length) return true;
+        const mine = locationsOf(e);
+        return mine.length ? mine.some(l => picked.includes(l)) : picked.includes(BLANK);
+    };
+    // ⛔ "Models we own" = catalog entries with a folder on disk. A model enters the
+    // catalog only from its folder (Locations); entries no refresh found are kept -
+    // benchmarks and serving rows point at them - but listed apart.
+    const owned = entries.filter(e => foldersOf(e).length > 0);
+    const missing = entries.filter(e => foldersOf(e).length === 0);
+    const locationValues = (): string[] => [
+        ...locations.map(l => l.name),
+    ];
+
+    // Runs on: the machines entered on the entry, by Lab name.
+    const runsOn = (e: ModelsCatalogEntry): string =>
+        runsOnIds(e.runsOnJson).map(id => machines.get(id) ?? `#${id}`).sort().join(" · ") || "—";
     const traitsOf = (e: ModelsCatalogEntry): string => {
         try { return (JSON.parse(e.traitsJson ?? "[]") as string[]).join(" · ") || "—"; }
         catch { return "—"; }
+    };
+    // Censored is READ FROM THE TRAITS, never a second field to keep in step: a build with the
+    // refusal direction removed carries "uncensored" or "abliterated", so yes/no filters in one click.
+    const censoredOf = (e: ModelsCatalogEntry): string => {
+        try {
+            const t = (JSON.parse(e.traitsJson ?? "[]") as string[]).map(x => x.toLowerCase());
+            return t.includes("uncensored") || t.includes("abliterated") ? "no" : "yes";
+        } catch { return "yes"; }
     };
     // Architecture and active params are two columns, not one string:
     // "35B · MoE · 3B" reads as three sortable facts, and a dense shows a dash for active.
     // What each cell READS AS - filters offer exactly these values.
     const cellText = (e: ModelsCatalogEntry, field: string): string =>
         field === "name" ? e.name
+            : field === "hf" ? (e.hfId ?? "—")
             : field === "family" ? (e.family ?? "—")
             : field === "params" ? (e.paramsB != null ? `${e.paramsB}B` : "—")
             : field === "arch" ? (e.architecture ?? "—")
@@ -278,12 +358,13 @@ const ModelsCatalog = () => {
             : field === "released" ? (e.releaseDate ?? "—")
             : field === "quant" ? (e.quant ?? "—")
             : field === "context" ? (e.contextLength != null ? `${Math.round(e.contextLength / 1024)}K` : "—")
-            : field === "gb" ? (e.sizeGb != null ? e.sizeGb.toFixed(2) : "—")
             : field === "score" ? (scoreOf(e.id)?.toString() ?? "—")
-            : field === "runs" ? runsOn(e.id)
-            : field === "storage" ? (e.storageLocation ?? "—")
+            : field === "runs" ? runsOn(e)
+            : field === "location" ? (locationsOf(e).join(" · ") || "—")
+            : field === "disk" ? (diskGbOf(e) != null ? diskGbOf(e)!.toFixed(1) : "—")
             : field === "category" ? (e.category ?? "—")
             : field === "traits" ? traitsOf(e)
+            : field === "censored" ? censoredOf(e)
             : field === "status" ? e.status
             : "";
     // What a FILTER matches, where it differs from what the cell shows: Released filters by
@@ -302,20 +383,30 @@ const ModelsCatalog = () => {
             case "arch": return (e.architecture ?? "").toLowerCase();
             case "active": return e.activeParamsB ?? -1;
             case "context": return e.contextLength ?? -1;
-            case "gb": return e.sizeGb ?? -1;
             case "score": return scoreOf(e.id) ?? -1;
+            case "disk": return diskGbOf(e) ?? -1;
             default: return cellText(e, col).toLowerCase();
         }
     };
-    const shown = entries
-        .filter(e => passesFilters(e, filters, filterText))
+    const otherFilters: ColumnFilters = { ...filters };
+    delete otherFilters["location"];
+    const shown = owned
+        .filter(e => passesFilters(e, otherFilters, filterText) && passesLocation(e))
         .sort((a, b) => {
             const x = sortVal(a, sort.col), y = sortVal(b, sort.col);
             const d = typeof x === "number" && typeof y === "number"
                 ? x - y : String(x).localeCompare(String(y));
             return sort.desc ? -d : d;
         });
-    const NO_FILTER = new Set(["gb", "score", "context", "params"]);
+    const NO_FILTER = new Set(["gb", "disk", "score", "context", "params"]);
+    // The footer: totals over the rows SHOWN, so a filter's total is one glance.
+    // A total with its unit: TB from 1,000 GB, else GB.
+    const sizeText = (gbTotal: number) => gbTotal >= 1000 ? `${(gbTotal / 1000).toFixed(2)} TB` : `${gbTotal.toFixed(1)} GB`;
+    const sumOf = (vals: (number | null)[]) => vals.reduce<number>((s, v) => s + (v ?? 0), 0);
+    const footerText = (f: string): string =>
+        f === "name" ? `${shown.length} model${shown.length === 1 ? "" : "s"}`
+            : f === "disk" ? sizeText(sumOf(shown.map(diskGbOf)))
+            : "";
     const labelFor = (f: string) =>
         f === "score" ? (refMetric ? refLabel(refMetric) : "Score")
             : CATALOG_COLUMNS.find(c => c.field === f)?.label ?? f;
@@ -326,18 +417,139 @@ const ModelsCatalog = () => {
         </Box>
     );
 
+    // On disk for ONE location: a model held in two tiers counts in each section.
+    const diskIn = (e: ModelsCatalogEntry, locId: number): string =>
+        gb(foldersOf(e).filter(f => f.locationId === locId).reduce((t, f) => t + f.sizeBytes, 0)).toFixed(1);
+    // One model's row (plus its open quant sub-rows); locId = drawn inside that location's section.
+    // A folder's BUILD, read from its name and its source repo's: the format words
+    // (mirrors Service_Models_HfResolver.FormatWord) - "GGUF", "NVFP4", "EXL3 2.75bpw
+    // TensorFold". None = the model's original weights.
+    const FORMAT_WORD = /^(gguf|ggml|safetensors|fp8|fp4|fp16|bf16|f16|f32|nvfp4|mxfp4|int4|int8|w\d+a\d+|awq|gptq|exl\d|mlx|\d+(\.\d+)?bpw|\d+bit|oq\d+\w*|mtp|tensorfold|tr\d|ud|i?q\d\w*|dynamic|high|highest)$/i;
+    const buildOf = (fo: ModelsStorageFolder): string => {
+        const words: string[] = [];
+        for (const n of [fo.folder, (fo.sourceRepo ?? "").split("/").pop() ?? ""])
+            for (const t of n.split(/[-_]/))
+                if (t && FORMAT_WORD.test(t) && !words.some(w => w.toLowerCase() === t.toLowerCase())) words.push(t);
+        return words.length ? words.join(" ") : "original weights";
+    };
+    // The folders a row expands to: in one location's section only that location's.
+    const foldersShown = (e: ModelsCatalogEntry, locId?: number) =>
+        foldersOf(e).filter(fo => locId == null || fo.locationId === locId)
+            .sort((x, y) => (locOrder.get(x.locationId)! - locOrder.get(y.locationId)!) || x.folder.localeCompare(y.folder));
+
+    // A model's name, flagged when any of its folders is a last copy (source gone upstream).
+    const modelName = (e: ModelsCatalogEntry) => {
+        const gone = foldersOf(e).filter(fo => fo.upstreamRemoved);
+        return gone.length === 0 ? e.name : (
+            <Tooltip arrow title={`Upstream removed for ${gone.map(fo => fo.folder).join(", ")} - that copy may be the last`}>
+                <span>{e.name} <Box component="span" sx={{ color: "warning.main" }}>⚠</Box></span>
+            </Tooltip>);
+    };
+
+    // A model row's cell.
+    const modelCell = (e: ModelsCatalogEntry, f: string, locId?: number) =>
+        f === "quant" ? (foldersShown(e, locId).length > 1 ? `${foldersShown(e, locId).length} builds`
+                         : foldersShown(e, locId).length === 1 ? buildOf(foldersShown(e, locId)[0]) : (quantsOf(e)[0]?.quant ?? "—"))
+        : f === "score" ? (() => {
+            const ref = refMetric ? refScoresFor(refScores, refMetric).get(e.id) : undefined;
+            return ref ? (
+                <Tooltip arrow placement="top" title={
+                    `${refLabel(ref.metric)}: ${ref.value} — published for the full-precision checkpoint, not any served quant. Source: ${ref.source ?? "unknown"}`}>
+                    <Box component="span" sx={{ cursor: "help", whiteSpace: "nowrap", borderBottom: "1px dotted rgba(0,0,0,0.3)" }}>
+                        {ref.value}
+                    </Box>
+                </Tooltip>
+            ) : "—";
+        })()
+        : f === "status" ? <Chip label={e.status} size="small" color={statusColor(e.status)} />
+        // the model's page on Hugging Face; none yet = a prompt to add it (the row opens the editor)
+        : f === "hf" ? (e.hfId
+            ? <Box component="a" href={`https://huggingface.co/${e.hfId}`} target="_blank" rel="noopener noreferrer"
+                onClick={ev => ev.stopPropagation()} sx={{ color: "primary.main", whiteSpace: "nowrap" }}>{e.hfId}</Box>
+            : <Box component="span" sx={{ color: "text.disabled" }}>add link</Box>)
+        : f === "disk" && locId != null ? diskIn(e, locId)
+        // Inside a location's section the row IS that location's copy - not every tier it is in.
+        : f === "location" && locId != null ? (locName.get(locId) ?? "—")
+        : cellText(e, f);
+
+    // A folder sub-row's cell: the folder's own facts where it has them (tier, name, build,
+    // measured size), the model's everywhere else - every column filled.
+    const folderCell = (e: ModelsCatalogEntry, fo: ModelsStorageFolder, f: string) =>
+        f === "location" ? (locName.get(fo.locationId) ?? "—")
+        : f === "name" ? (
+            <Box sx={{ pl: 3.5, display: "flex", flexDirection: "column", lineHeight: 1.25, gap: "2px" }}>
+                <span>{fo.folder}</span>
+                {fo.sourceRepo && <Box component="span" sx={{ fontSize: 11, color: "text.secondary" }}>{fo.sourceRepo}</Box>}
+                {(fo.upstreamRemoved || fo.supersededBy) && (
+                    <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
+                        {fo.upstreamRemoved && (
+                            <Tooltip arrow title="Its source repo is gone from Hugging Face - this copy may be the last. Keep it on a backed-up tier, not Replaceable.">
+                                <Chip size="small" color="warning" variant="outlined" label="⚠ Upstream removed" sx={{ height: 18, fontSize: 10.5 }} />
+                            </Tooltip>
+                        )}
+                        {fo.supersededBy && <Chip size="small" variant="outlined" label={`Superseded by ${fo.supersededBy}`} sx={{ height: 18, fontSize: 10.5 }} />}
+                    </Box>
+                )}
+            </Box>)
+        : f === "quant" ? buildOf(fo)
+        : f === "disk" ? gb(fo.sizeBytes).toFixed(1)
+        : modelCell(e, f);
+
+    // One model's row, and when expanded one full row per folder it is stored in;
+    // locId = drawn inside that location's section.
+    const renderModel = (e: ModelsCatalogEntry, locId?: number) => (
+                            <Fragment key={`${locId ?? "all"}-${e.id}`}>
+                            <TableRow hover sx={{ cursor: "pointer" }} onClick={() => openEdit(e)}>
+                                {visibleColumns.map((f: string) => (
+                                    <TableCell key={f} align={alignFor(f) as "left" | "right"}
+                                        sx={f === "name" ? { ...TABLE_CELL_SX, fontWeight: 600 } : { ...TABLE_CELL_SX, color: "text.secondary" }}>
+                                        {f === visibleColumns[0] ? (
+                                            // The expand caret leads the FIRST column, whichever it is.
+                                            <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+                                                {foldersShown(e, locId).length > 0 ? (
+                                                    <Box component="span" onClick={ev => { ev.stopPropagation(); toggleQuants(e.id); }}
+                                                        sx={{ display: "flex", cursor: "pointer", color: "text.secondary" }}>
+                                                        {openQuants.has(e.id) ? <ExpandMoreIcon fontSize="small" /> : <KeyboardArrowRightIcon fontSize="small" />}
+                                                    </Box>
+                                                ) : <Box component="span" sx={{ width: 20 }} />}
+                                                {f === "name" ? modelName(e) : modelCell(e, f, locId)}
+                                            </Box>
+                                        ) : f === "name" ? modelName(e) : modelCell(e, f, locId)}
+                                    </TableCell>
+                                ))}
+                            </TableRow>
+                            {openQuants.has(e.id) && foldersShown(e, locId).map(fo => (
+                                <TableRow key={`${locId ?? "all"}-${e.id}-f${fo.id}`} hover sx={{ cursor: "pointer" }} onClick={() => openEdit(e)}>
+                                    {visibleColumns.map((f: string) => (
+                                        <TableCell key={f} align={alignFor(f) as "left" | "right"}
+                                            sx={{ ...TABLE_CELL_SX, color: f === "name" ? "text.primary" : "text.secondary" }}>
+                                            {f === visibleColumns[0] && f !== "name"
+                                                ? <Box component="span" sx={{ pl: 3 }}>{folderCell(e, fo, f)}</Box>
+                                                : folderCell(e, fo, f)}
+                                        </TableCell>
+                                    ))}
+                                </TableRow>
+                            ))}
+                            </Fragment>
+    );
+
     return (
         <Box sx={{ padding: 2 }}>
             <Typography variant="h6" sx={{ mb: 2 }}>Catalog</Typography>
 
             {error && <Typography color="error" variant="body2" sx={{ mb: 2 }}>{error}</Typography>}
+            {refreshNote && (
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                    Refreshed - {refreshNote}
+                </Typography>
+            )}
 
             <Accordion expanded={tableExpanded} onChange={() => setTableExpanded(!tableExpanded)}
                 TransitionProps={{ timeout: tableExpanded ? undefined : 0 }}>
                 <AccordionSummary expandIcon={<ExpandMoreIcon />} sx={ACCORDION_SUMMARY_SX}>
                     <Box sx={ACCORDION_HEADER_BOX_SX}>
                         <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
-                            Models we own ({entries.length})
+                            Models we own ({owned.length})
                         </Typography>
                         <Box sx={ACCORDION_CONTROLS_SX} onClick={(e) => e.stopPropagation()}>
                             {refMetricsPresent(refScores).length > 0 && (
@@ -352,23 +564,38 @@ const ModelsCatalog = () => {
                             <IconButton size="small" onClick={openColPicker}>
                                 <SettingsIcon fontSize="small" />
                             </IconButton>
-                            <Button startIcon={<AddIcon />} variant="contained" color="primary" size="small"
-                                onClick={() => openEdit(null)}>
-                                Add Model
+                            <Button size="small" variant={groupByLocation ? "contained" : "outlined"}
+                                disabled={locations.length === 0}
+                                onClick={() => setGroupByLocation(!groupByLocation)}>
+                                Group by location
                             </Button>
+                            <Button startIcon={<FolderIcon />} variant="outlined" size="small"
+                                onClick={() => setLocationsOpen(true)}>
+                                Locations
+                            </Button>
+                            {locations.length > 0 && (
+                                <Button startIcon={<RefreshIcon />} variant="outlined" size="small"
+                                    disabled={refreshing} onClick={refreshStorage}>
+                                    {refreshing ? "Refreshing…" : "Refresh"}
+                                </Button>
+                            )}
                         </Box>
                     </Box>
                 </AccordionSummary>
                 <AccordionDetails sx={{ p: 0 }}>
-                {entries.length === 0 && !error ? (
+                {owned.length === 0 && !error ? (
                     <Typography variant="body2" color="text.secondary" sx={{ p: 2 }}>
-                        The models we own - one row per checkpoint+quant, measured sizes. No entries yet.
+                        {locations.length === 0
+                            ? "Models enter this list from disk: open Locations, add the path your model folders live under, and Refresh."
+                            : "No catalog model has a folder in any location yet. Open Locations, give each folder its Hugging Face source (see How this works) and Refresh."}
                     </Typography>
                 ) : (
                 // Too many columns scroll INSIDE this box rather than spilling past
                 // the page. minWidth 0 lets the flex child shrink so the
-                // scrollbar appears instead of the page widening.
-                <Box sx={{ overflowX: "auto", maxWidth: "100%", minWidth: 0 }}>
+                // scrollbar appears instead of the page widening. The box is capped
+                // to the viewport, so the horizontal bar sits at the bottom of the
+                // visible area - not at the end of a long page.
+                <Box sx={{ overflow: "auto", maxWidth: "100%", minWidth: 0, maxHeight: "calc(100vh - 220px)" }}>
                 <Table size="small" sx={{ width: "max-content", minWidth: "100%", "& th, & td": { whiteSpace: "nowrap" } }}>
                     <TableHead>
                         <TableRow sx={TABLE_HEADER_ROW_SX}>
@@ -380,8 +607,9 @@ const ModelsCatalog = () => {
                                     {!NO_FILTER.has(f) && (
                                         <ColumnFilterButton label={labelFor(f)}
                                             values={f === "released"
-                                                ? distinctValues(entries, e => filterText(e, f)).sort((a, b) => a === BLANK ? 1 : b === BLANK ? -1 : b.localeCompare(a))
-                                                : distinctValues(entries, e => filterText(e, f))}
+                                                ? distinctValues(owned, e => filterText(e, f)).sort((a, b) => a === BLANK ? 1 : b === BLANK ? -1 : b.localeCompare(a))
+                                                : f === "location" ? locationValues()
+                                                : distinctValues(owned, e => filterText(e, f))}
                                             selected={filters[f] ?? []}
                                             groupOf={f === "released" ? (v => v === BLANK ? null : v.slice(0, 4)) : undefined}
                                             labelOf={f === "released" ? monthLabel : undefined}
@@ -392,62 +620,63 @@ const ModelsCatalog = () => {
                         </TableRow>
                     </TableHead>
                     <TableBody>
-                        {shown.map((e) => (
-                            <Fragment key={e.id}>
-                            <TableRow hover sx={{ cursor: "pointer" }} onClick={() => openEdit(e)}>
-                                {visibleColumns.map((f: string) => (
-                                    <TableCell key={f} align={alignFor(f) as "left" | "right"}
-                                        sx={f === "name" ? { ...TABLE_CELL_SX, fontWeight: 600 } : { ...TABLE_CELL_SX, color: "text.secondary" }}>
-                                        {f === "name" ? (
-                                            <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-                                                {quantsOf(e).length > 1 ? (
-                                                    <Box component="span" onClick={ev => { ev.stopPropagation(); toggleQuants(e.id); }}
-                                                        sx={{ display: "flex", cursor: "pointer", color: "text.secondary" }}>
-                                                        {openQuants.has(e.id) ? <ExpandMoreIcon fontSize="small" /> : <KeyboardArrowRightIcon fontSize="small" />}
-                                                    </Box>
-                                                ) : <Box component="span" sx={{ width: 20 }} />}
-                                                {e.name}
-                                            </Box>
-                                        ) : f === "quant" ? (
-                                            quantsOf(e).length > 1
-                                                ? `${quantsOf(e).length} quants`
-                                                : (quantsOf(e)[0]?.quant ?? "—")
-                                        ) : f === "score" ? (() => {
-                                            const ref = refMetric ? refScoresFor(refScores, refMetric).get(e.id) : undefined;
-                                            return ref ? (
-                                                <Tooltip arrow placement="top" title={
-                                                    `${refLabel(ref.metric)}: ${ref.value} — published for the full-precision checkpoint, not any served quant. Source: ${ref.source ?? "unknown"}`}>
-                                                    <Box component="span" sx={{ cursor: "help", whiteSpace: "nowrap", borderBottom: "1px dotted rgba(0,0,0,0.3)" }}>
-                                                        {ref.value}
-                                                    </Box>
-                                                </Tooltip>
-                                            ) : "—";
-                                        })()
-                                        : f === "status" ? <Chip label={e.status} size="small" color={statusColor(e.status)} />
-                                        : cellText(e, f)}
-                                    </TableCell>
-                                ))}
-                            </TableRow>
-                            {openQuants.has(e.id) && quantsOf(e).map(q => (
-                                <TableRow key={`${e.id}-${q.quant}`} sx={{ bgcolor: "action.hover" }}>
-                                    {visibleColumns.map((f: string) => (
-                                        <TableCell key={f} align={alignFor(f) as "left" | "right"}
-                                            sx={{ ...TABLE_CELL_SX, color: "text.secondary", fontSize: 12.5, py: "6px" }}>
-                                            {f === "name" ? <Box component="span" sx={{ pl: 3.5 }}>{q.quant}</Box>
-                                                : f === "gb" ? (q.sizeGb != null ? q.sizeGb.toFixed(2) : "—")
-                                                : ""}
-                                        </TableCell>
-                                    ))}
-                                </TableRow>
+                        {groupByLocation
+                            ? locations.filter(l => !pickedLocations.length || pickedLocations.includes(l.name)).map(l => {
+                                const here = shown.filter(e => foldersOf(e).some(f => f.locationId === l.id));
+                                if (!here.length) return null;
+                                const gbHere = here.reduce((t, e) => t + Number(diskIn(e, l.id)), 0);
+                                return (
+                                    <Fragment key={`loc-${l.id}`}>
+                                        <TableRow sx={{ bgcolor: "action.selected" }}>
+                                            <TableCell colSpan={visibleColumns.length} sx={{ ...TABLE_CELL_SX, fontWeight: 700 }}>
+                                                {l.name}
+                                                <Box component="span" sx={{ fontWeight: 400, color: "text.secondary", ml: 1.5 }}>
+                                                    {here.length} model{here.length === 1 ? "" : "s"} · {sizeText(gbHere)} on disk · {l.path}
+                                                </Box>
+                                            </TableCell>
+                                        </TableRow>
+                                        {here.map(e => renderModel(e, l.id))}
+                                    </Fragment>
+                                );
+                            })
+                            : shown.map(e => renderModel(e))}
+                        <TableRow sx={{ "& td": { borderTop: "2px solid rgba(0,0,0,0.12)", borderBottom: "none" } }}>
+                            {visibleColumns.map((f: string) => (
+                                <TableCell key={f} align={alignFor(f) as "left" | "right"}
+                                    sx={{ ...TABLE_CELL_SX, fontWeight: 600 }}>
+                                    {f === "name" ? <Box component="span" sx={{ pl: 3.5 }}>{footerText(f)}</Box> : footerText(f)}
+                                </TableCell>
                             ))}
-                            </Fragment>
-                        ))}
+                        </TableRow>
                     </TableBody>
                 </Table>
                 </Box>
                 )}
                 </AccordionDetails>
             </Accordion>
+
+            {missing.length > 0 && (
+                <Accordion defaultExpanded={false} sx={{ mt: 2 }}>
+                    <AccordionSummary expandIcon={<ExpandMoreIcon />} sx={ACCORDION_SUMMARY_SX}>
+                        <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
+                            In the catalog, not found on disk ({missing.length})
+                        </Typography>
+                    </AccordionSummary>
+                    <AccordionDetails>
+                        <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                            No refreshed location holds a folder for these. Their benchmarks, serving rows and scores
+                            carry the model's Hugging Face id: deleting an entry keeps them, and they re-attach when a folder holding that model is back. Its serving rows, scores and verdicts go with it.
+                        </Typography>
+                        <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
+                            {[...missing].sort((a, b) => a.name.localeCompare(b.name)).map(e =>
+                                <Chip key={e.id} label={e.name} size="small" variant="outlined" onClick={() => openEdit(e)} />)}
+                        </Box>
+                    </AccordionDetails>
+                </Accordion>
+            )}
+
+            <StorageLocationsDialog open={locationsOpen} onClose={() => setLocationsOpen(false)}
+                locations={locations} folders={folders} entries={entries} onChanged={load} />
 
             <ColumnPickerPopover
                 allColumns={CATALOG_COLUMNS}
@@ -461,9 +690,10 @@ const ModelsCatalog = () => {
             />
 
             <Dialog open={edit !== null} onClose={() => setEdit(null)} maxWidth="sm" fullWidth>
-                <DialogTitle>{edit?.id === null ? "Add model" : "Edit model"}</DialogTitle>
+                <DialogTitle>Edit model</DialogTitle>
                 <DialogContent sx={{ display: "flex", flexDirection: "column", gap: 2, pt: "8px !important" }}>
                     {field("Name (serving id)", "name", { helper: "The MODEL, not a serving id: qwen3.8-27b. Quant, window and MTP are ways of RUNNING it and live on the serving map" })}
+                    {field("Hugging Face", "hfId", { helper: "Paste the model's Hugging Face page link, or owner/repo - the MODEL, not a quant repo: Qwen/Qwen3.8-27B. It is the identity: Refresh sets it from the folders' sources; benchmarks, serving rows and scores re-attach by it" })}
                     <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 2 }}>
                         {field("Family", "family")}
                         {field("Params (B)", "paramsB")}
@@ -480,13 +710,27 @@ const ModelsCatalog = () => {
                         </TextField>
                         {field("Active params (B) — MoE only", "activeParamsB", { helper: "35B-A3B → 3" })}
                         {field("Release date", "releaseDate", { helper: "Upstream release, YYYY-MM-DD" })}
-                        {field("Quant", "quant")}
                         {field("Context (tokens)", "contextLength")}
                         {field("KV cache precision", "kvCachePrecision")}
-                        {field("Size GB — measured, never estimated", "sizeGb")}
                     </Box>
                     {field("Traits (JSON array)", "traitsJson", { helper: '["vision","mtp"]' })}
-                    {field("Storage location", "storageLocation", { helper: "Stays local — never synced to cloud" })}
+                    <TextField
+                        select label="Runs on" size="small" fullWidth
+                        value={edit?.runsOn ?? []}
+                        onChange={(e) => {
+                            const v = e.target.value as unknown as number[] | string;
+                            const ids = typeof v === "string" ? v.split(",").map(Number) : v;
+                            setEdit(prev => prev ? { ...prev, runsOn: ids } : prev);
+                        }}
+                        SelectProps={{
+                            multiple: true,
+                            renderValue: (sel) => (sel as number[]).map(id => machines.get(id) ?? `#${id}`).sort().join(" · "),
+                        }}
+                        helperText="Lab machines this model runs on"
+                    >
+                        {[...machines.entries()].sort((a, b) => a[1].localeCompare(b[1])).map(([id, name]) =>
+                            <MenuItem key={id} value={id}>{name}</MenuItem>)}
+                    </TextField>
                     {field("Category", "category", { helper: "Workload class: Agentic Coding, General AI, Vision, Utility… — groups the Benchmarks tables" })}
                     <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 2 }}>
                         <TextField
@@ -509,6 +753,14 @@ const ModelsCatalog = () => {
                     {field("Notes", "notes", { multiline: true })}
                 </DialogContent>
                 <DialogActions>
+                    <Button color="error" sx={{ mr: "auto" }} disabled={saving} onClick={async () => {
+                        if (!edit?.id) return;
+                        // Benchmarks keep the HF id and re-attach when the model is back; serving rows, scores and verdicts go with it.
+                        const res = await fetch(`/api/models/catalog/${edit.id}`, { method: "DELETE" });
+                        if (!res.ok) { setError(await res.text()); return; }
+                        setEdit(null);
+                        await load();
+                    }}>Delete entry</Button>
                     <Button onClick={() => setEdit(null)}>Cancel</Button>
                     <Button variant="contained" onClick={save} disabled={saving || !edit?.name.trim()}>
                         {saving ? "Saving…" : "Save"}

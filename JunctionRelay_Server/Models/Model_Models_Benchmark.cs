@@ -48,6 +48,10 @@ namespace JunctionRelayServer.Models
         // the fact. models_link_benchmarks attaches unlinked rows later.
         public int? ModelId { get; set; }
 
+        // The model's Hugging Face id - the DURABLE link. ModelId is a cached pointer that
+        // goes stale when a catalog row is deleted; JR re-points it by HfId. Stamped, never typed.
+        public string? HfId { get; set; }
+
         // Soft ref to Lab_Machines.Id, no FK — the machine the number was measured ON.
         // The same model on two boxes is two different measurements.
         public int? MachineId { get; set; }
@@ -105,6 +109,10 @@ namespace JunctionRelayServer.Models
         // Engine build the number came off, e.g. 'b10639-2a36554fc'. A speed
         // without its engine is not comparable across an upgrade.
         public string? Engine { get; set; }
+        // The runtime and its version as the submitter knows them ("vLLM", "0.1.dev20073"). The
+        // pages show these and never parse Engine; a row without them shows Engine verbatim.
+        public string? EngineName { get; set; }
+        public string? EngineVersion { get; set; }
 
         // Size of the weights ACTUALLY LOADED, GB. ⛔ Not the catalog's SizeGb,
         // which is the total of every quant held (68 GB for the 27B across

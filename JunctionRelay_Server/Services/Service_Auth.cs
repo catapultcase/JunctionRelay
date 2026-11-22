@@ -36,6 +36,12 @@ namespace JunctionRelayServer.Services
         private DateTime _lastAuthCheck = DateTime.MinValue;
         private readonly TimeSpan _cacheTimeout = TimeSpan.FromMinutes(1); // Cache for 1 minute
 
+        /// <summary>
+        /// Returned by <see cref="GetAuthModeAsync"/> when the authentication_mode setting
+        /// cannot be read. Authorization treats it as the strictest mode and refuses requests.
+        /// </summary>
+        public const string AuthModeUnavailable = "unavailable";
+
         public Service_Auth(IDatabaseConnectionFactory dbFactory, ISecretsService secretsService)
         {
             _dbFactory = dbFactory;
@@ -69,16 +75,11 @@ namespace JunctionRelayServer.Services
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error checking authentication status: {ex.Message}");
+                Console.WriteLine($"Error checking authentication status ({ex.GetType().Name}); treating authentication as enabled");
 
-                // If we have a cached value, use it even if expired
-                if (_cachedAuthEnabled.HasValue)
-                {
-                    return _cachedAuthEnabled.Value;
-                }
-
-                // Default to authentication disabled if we can't check
-                return false;
+                // Fail closed: never fall back to "authentication disabled" (or a cached
+                // "disabled" value) when the current mode cannot be determined.
+                return true;
             }
         }
 
@@ -107,8 +108,12 @@ namespace JunctionRelayServer.Services
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error getting authentication mode: {ex.Message}");
-                return "none"; // Default fallback
+                // Fail closed: an unreadable mode must never become "none" (open). Log the
+                // exception type (and SQLite error code) only, not the message, so nothing
+                // from the connection string or the database leaks into the log.
+                var code = ex is SqliteException sqlite ? $" (SQLite error {sqlite.SqliteErrorCode})" : string.Empty;
+                Console.WriteLine($"[Auth] Could not read authentication_mode: {ex.GetType().Name}{code}. Refusing authorization until it can be read.");
+                return AuthModeUnavailable;
             }
         }
 

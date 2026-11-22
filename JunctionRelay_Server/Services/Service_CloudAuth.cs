@@ -38,6 +38,8 @@ namespace JunctionRelayServer.Services
         private readonly IService_Jwt _jwtService;
         private readonly Service_LoginAndAuthentication_Logger _authLogger;
         private readonly Service_AuthCookieManager _cookieManager;
+        private readonly Service_CloudLoginStateStore _loginStateStore;
+        private readonly Service_CloudOwnerStore _ownerStore;
 
         // Cache configuration
         private static readonly TimeSpan ValidResponseCacheDuration = TimeSpan.FromSeconds(60);
@@ -61,7 +63,9 @@ namespace JunctionRelayServer.Services
             IService_Settings settingsService,
             IService_Jwt jwtService,
             Service_LoginAndAuthentication_Logger authLogger,
-            Service_AuthCookieManager cookieManager)
+            Service_AuthCookieManager cookieManager,
+            Service_CloudLoginStateStore loginStateStore,
+            Service_CloudOwnerStore ownerStore)
         {
             _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
             _httpClient = httpClientFactory.CreateClient();
@@ -72,6 +76,8 @@ namespace JunctionRelayServer.Services
             _jwtService = jwtService ?? throw new ArgumentNullException(nameof(jwtService));
             _authLogger = authLogger ?? throw new ArgumentNullException(nameof(authLogger));
             _cookieManager = cookieManager ?? throw new ArgumentNullException(nameof(cookieManager));
+            _loginStateStore = loginStateStore ?? throw new ArgumentNullException(nameof(loginStateStore));
+            _ownerStore = ownerStore ?? throw new ArgumentNullException(nameof(ownerStore));
         }
 
         public async Task<IActionResult> InitiateLoginAsync(JsonElement request)
@@ -92,7 +98,10 @@ namespace JunctionRelayServer.Services
             try
             {
                 var initiateUrl = $"{cloudApiUrl}/auth/initiate-login";
-                var payload = new { origin };
+                // Single-use nonce the OAuth callback must present before the stored cloud
+                // session can be replaced.
+                var state = _loginStateStore.Issue();
+                var payload = new { origin, state };
 
                 var response = await _httpClient.PostAsJsonAsync(initiateUrl, payload);
                 if (!response.IsSuccessStatusCode)
@@ -111,6 +120,12 @@ namespace JunctionRelayServer.Services
                     var authUrl = authUrlEl.GetString();
                     if (!string.IsNullOrWhiteSpace(authUrl))
                     {
+                        // If the Cloud API put its own state in the auth URL, that is the value the
+                        // callback will carry; tie it to the nonce issued for this login.
+                        var cloudState = ReadStateFromUrl(authUrl);
+                        if (!string.IsNullOrEmpty(cloudState) && cloudState != state)
+                            _loginStateStore.Bind(state, cloudState);
+
                         Console.WriteLine("[CLOUD_AUTH] 🔁 Returning authUrl for browser redirect.");
                         _authLogger.LogOAuthFlow("InitiateLogin", success: true);
                         return new OkObjectResult(new { authUrl });
@@ -145,13 +160,20 @@ namespace JunctionRelayServer.Services
             }
 
             var code = codeElement.GetString();
-            var state = stateElement.GetString();
+            var state = stateElement.ValueKind == JsonValueKind.String ? stateElement.GetString() : null;
+
+            if (!_loginStateStore.TryConsume(state))
+            {
+                Console.WriteLine("[CLOUD_AUTH] Refused code exchange: missing, unknown, used or expired login state.");
+                _authLogger.LogOAuthFlow("ExchangeCode", success: false, errorMessage: "Invalid login state");
+                return new BadRequestObjectResult(new { message = "Invalid or expired login state" });
+            }
 
             var backendId = _cloudSessionStore.GetBackendId() ?? "";
             var friendlyName = _cloudSessionStore.GetFriendlyName();
 
-            Console.WriteLine($"[CLOUD_AUTH] 🌐 Exchanging code with cloud. Code={code}, State={state}, Backend={backendId}");
-            _authLogger.LogOAuthFlow("ExchangeCode", state: state, code: code);
+            Console.WriteLine("[CLOUD_AUTH] Exchanging code with cloud.");
+            _authLogger.LogOAuthFlow("ExchangeCode");
 
             try
             {
@@ -168,7 +190,7 @@ namespace JunctionRelayServer.Services
                 if (!response.IsSuccessStatusCode)
                 {
                     Console.WriteLine($"[CLOUD_AUTH] Failed to exchange code with cloud: {response.StatusCode}");
-                    _authLogger.LogOAuthFlow("ExchangeCode", state: state, code: code, success: false, errorMessage: $"HTTP {response.StatusCode}");
+                    _authLogger.LogOAuthFlow("ExchangeCode", success: false, errorMessage: $"HTTP {response.StatusCode}");
                     return new ObjectResult(new { message = "Failed to exchange cloud auth code." }) { StatusCode = 500 };
                 }
 
@@ -186,14 +208,21 @@ namespace JunctionRelayServer.Services
                     {
                         userId = ExtractUserIdFromToken(token);
                         email = ExtractEmailFromToken(token);
-                        if (!string.IsNullOrEmpty(userId))
-                        {
-                            _cloudSessionStore.StoreSession(token, refreshToken, userId);
-                            Console.WriteLine("[CLOUD_AUTH] ✅ Stored tokens in cloud session store successfully");
 
-                            // Clear any cached data for the old session (covers user-info, validate, sessions)
-                            InvalidateUserCaches(token);
+                        // Only this server's fixed owner may sign in; any other Cloud account
+                        // is refused before the stored session is touched.
+                        if (!_ownerStore.ClaimOrMatch(userId))
+                        {
+                            Console.WriteLine("[CLOUD_AUTH] Refused code exchange: cloud account is not this server's owner.");
+                            _authLogger.LogLogin(userId ?? "Unknown", email ?? "Unknown", "cloud", success: false, errorMessage: "Not the server owner");
+                            return new ObjectResult(new { message = "This cloud account is not the owner of this server" }) { StatusCode = 403 };
                         }
+
+                        _cloudSessionStore.StoreSession(token, refreshToken, userId!);
+                        Console.WriteLine("[CLOUD_AUTH] ✅ Stored tokens in cloud session store successfully");
+
+                        // Clear any cached data for the old session (covers user-info, validate, sessions)
+                        InvalidateUserCaches(token);
                     }
                 }
 
@@ -204,13 +233,22 @@ namespace JunctionRelayServer.Services
             catch (Exception ex)
             {
                 Console.WriteLine($"[CLOUD_AUTH] Error during code exchange: {ex.Message}");
-                _authLogger.LogOAuthFlow("ExchangeCode", state: state, code: code, success: false, errorMessage: ex.Message);
+                _authLogger.LogOAuthFlow("ExchangeCode", success: false, errorMessage: ex.Message);
                 return new ObjectResult(new { message = "Error during code exchange" }) { StatusCode = 500 };
             }
         }
 
         public async Task<IActionResult> HandleCallbackAsync(string code, string state, HttpContext httpContext)
         {
+            // The state must be a nonce this server issued when the login started, unused and
+            // unexpired, before anything here may touch the stored cloud session.
+            if (!_loginStateStore.TryConsume(state))
+            {
+                Console.WriteLine("[CLOUD_AUTH] Refused OAuth callback: missing, unknown, used or expired login state.");
+                _authLogger.LogOAuthFlow("Callback", success: false, errorMessage: "Invalid login state");
+                return new RedirectResult("/settings?auth=error&message=Invalid or expired login state");
+            }
+
             var cloudApiUrl = _configuration["JunctionRelayCloud:ApiUrl"];
             if (string.IsNullOrEmpty(cloudApiUrl))
             {
@@ -235,8 +273,7 @@ namespace JunctionRelayServer.Services
                 var response = await _httpClient.PostAsJsonAsync(exchangeUrl, payload);
                 if (!response.IsSuccessStatusCode)
                 {
-                    var errorContent = await response.Content.ReadAsStringAsync();
-                    Console.WriteLine($"[CLOUD_AUTH] Failed to exchange code during callback: {response.StatusCode}, Content: {errorContent}");
+                    Console.WriteLine($"[CLOUD_AUTH] Failed to exchange code during callback: {response.StatusCode}");
                     return new RedirectResult("/settings?auth=error&message=Failed to complete authentication");
                 }
 
@@ -257,15 +294,22 @@ namespace JunctionRelayServer.Services
                     return new RedirectResult("/settings?auth=error&message=Missing tokens in response");
                 }
 
+                // Only this server's fixed owner may sign in. Any other Cloud account (or a
+                // token without a user id) is refused before the stored session or the
+                // session cookie is touched.
                 string? userId = ExtractUserIdFromToken(token);
-                if (!string.IsNullOrEmpty(userId))
+                if (!_ownerStore.ClaimOrMatch(userId))
                 {
-                    _cloudSessionStore.StoreSession(token, refreshToken, userId);
-                    Console.WriteLine("[CLOUD_AUTH] Stored tokens in cloud session store successfully");
-
-                    // Clear any cached data for the old session
-                    InvalidateUserCaches(token);
+                    Console.WriteLine("[CLOUD_AUTH] Refused OAuth callback: cloud account is not this server's owner.");
+                    _authLogger.LogOAuthFlow("Callback", success: false, errorMessage: "Not the server owner");
+                    return new RedirectResult("/settings?auth=error&message=This cloud account is not the owner of this server");
                 }
+
+                _cloudSessionStore.StoreSession(token, refreshToken, userId!);
+                Console.WriteLine("[CLOUD_AUTH] Stored tokens in cloud session store successfully");
+
+                // Clear any cached data for the old session
+                InvalidateUserCaches(token);
 
                 // Set httpOnly session cookie with the cloud token (no tokens in URL)
                 _cookieManager.SetSessionCookie(httpContext.Response, token, SessionExpiresInSeconds);
@@ -287,6 +331,83 @@ namespace JunctionRelayServer.Services
 
         public async Task<IActionResult> ValidateTokenAsync(string? authHeader)
             => await ProxyCloudRequest("auth/validate-token", HttpMethod.Post, authHeader, cacheDuration: ValidResponseCacheDuration);
+
+        public async Task<string?> ValidateOwnerTokenAsync(string? authHeader)
+        {
+            // The fixed owner binding, not the last stored session's user.
+            var ownerId = _ownerStore.GetOwnerId();
+            if (string.IsNullOrEmpty(ownerId))
+            {
+                Console.WriteLine("[CLOUD_AUTH] Refused cloud token: this server has no stored owner.");
+                return null;
+            }
+
+            var result = await ValidateTokenAsync(authHeader);
+            if (result is not OkObjectResult { Value: JsonElement body })
+                return null;
+
+            var validatedId = ReadValidatedUserId(body);
+            if (string.IsNullOrEmpty(validatedId))
+            {
+                Console.WriteLine("[CLOUD_AUTH] Refused cloud token: validation response carried no user id.");
+                return null;
+            }
+
+            if (!string.Equals(validatedId, ownerId, StringComparison.Ordinal))
+            {
+                Console.WriteLine("[CLOUD_AUTH] Refused cloud token: validated user is not this server's owner.");
+                return null;
+            }
+
+            return validatedId;
+        }
+
+        /// <summary>
+        /// Reads the user id from an auth/validate-token response. The stored owner id is the
+        /// token's "userId" claim, so "userId" fields (top level or under "user") win; "user.id",
+        /// "sub" or a plain "user" string are used only when no "userId" field is present.
+        /// Every id at the chosen level must agree. An explicit "valid" other than true, or no
+        /// usable id, yields null.
+        /// </summary>
+        internal static string? ReadValidatedUserId(JsonElement body)
+        {
+            if (body.ValueKind != JsonValueKind.Object) return null;
+            if (body.TryGetProperty("valid", out var valid) && valid.ValueKind != JsonValueKind.True) return null;
+
+            var hasUser = body.TryGetProperty("user", out var user);
+            var userObject = hasUser && user.ValueKind == JsonValueKind.Object;
+
+            var primary = new List<string?>();
+            if (body.TryGetProperty("userId", out var userId)) primary.Add(ReadId(userId));
+            if (userObject && user.TryGetProperty("userId", out var nestedUserId)) primary.Add(ReadId(nestedUserId));
+            if (primary.Count > 0) return Agreed(primary);
+
+            var fallback = new List<string?>();
+            if (userObject && user.TryGetProperty("id", out var nestedId)) fallback.Add(ReadId(nestedId));
+            if (hasUser && !userObject && user.ValueKind != JsonValueKind.Null) fallback.Add(ReadId(user));
+            if (body.TryGetProperty("sub", out var sub)) fallback.Add(ReadId(sub));
+            return Agreed(fallback);
+        }
+
+        private static string? Agreed(List<string?> ids)
+        {
+            if (ids.Count == 0 || ids.Any(string.IsNullOrEmpty)) return null;
+            return ids.Distinct(StringComparer.Ordinal).Count() == 1 ? ids[0] : null;
+        }
+
+        private static string? ReadId(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            _ => null
+        };
+
+        private static string? ReadStateFromUrl(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
+            return query.TryGetValue("state", out var values) && values.Count == 1 ? values[0] : null;
+        }
 
         public async Task<IActionResult> GetAuthStatusAsync(string? authHeader)
         {
@@ -604,7 +725,7 @@ namespace JunctionRelayServer.Services
             // Only cache GET requests and read-only POST (validate-token)
             if (cacheDuration.HasValue && (method == HttpMethod.Get || endpoint == "auth/validate-token"))
             {
-                var cacheKey = $"proxy:{endpoint}:{GenerateUserKeySuffix(token)}";
+                var cacheKey = CacheKey(endpoint, token);
                 // var threadId = Thread.CurrentThread.ManagedThreadId;
                 // Console.WriteLine($"[SINGLEFLIGHT] Thread {threadId} requesting {endpoint} with cache key: {cacheKey}");
 
@@ -766,12 +887,11 @@ namespace JunctionRelayServer.Services
 
         private void InvalidateUserCaches(string token)
         {
-            var suffix = GenerateUserKeySuffix(token);
             var keysToRemove = new[]
             {
-                $"proxy:auth/user-info:{suffix}",
-                $"proxy:auth/validate-token:{suffix}",
-                $"proxy:sessions/sessions:{suffix}"
+                CacheKey("auth/user-info", token),
+                CacheKey("auth/validate-token", token),
+                CacheKey("sessions/sessions", token)
             };
 
             foreach (var key in keysToRemove)
@@ -786,6 +906,14 @@ namespace JunctionRelayServer.Services
                 _singleflightGates.TryRemove(key, out _);
             }
         }
+
+        // A validation result decides authorization, so it is cached under a hash of the whole
+        // token: keying it on the unverified userId claim would let a forged token reuse the
+        // owner's cached "valid" answer.
+        private string CacheKey(string endpoint, string token)
+            => endpoint == "auth/validate-token"
+                ? $"proxy:{endpoint}:tokfull:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)))}"
+                : $"proxy:{endpoint}:{GenerateUserKeySuffix(token)}";
 
         private string GenerateUserKeySuffix(string token)
         {
@@ -807,7 +935,7 @@ namespace JunctionRelayServer.Services
                 var parts = token.Split('.');
                 if (parts.Length != 3) return null;
 
-                var payload = parts[1];
+                var payload = parts[1].Replace('-', '+').Replace('_', '/'); // base64url
                 // Add padding if needed
                 payload = payload.PadRight((payload.Length + 3) / 4 * 4, '=');
 
@@ -833,7 +961,7 @@ namespace JunctionRelayServer.Services
                 var parts = token.Split('.');
                 if (parts.Length != 3) return null;
 
-                var payload = parts[1];
+                var payload = parts[1].Replace('-', '+').Replace('_', '/'); // base64url
                 // Add padding if needed
                 payload = payload.PadRight((payload.Length + 3) / 4 * 4, '=');
 

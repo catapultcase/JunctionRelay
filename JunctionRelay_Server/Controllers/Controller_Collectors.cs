@@ -17,6 +17,7 @@
  * along with JunctionRelay. If not, see <https://www.gnu.org/licenses/>.
  */
 
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc;
 using JunctionRelayServer.Models;
 using JunctionRelayServer.Services;
@@ -38,6 +39,8 @@ namespace JunctionRelayServer.Controllers
         private readonly Service_Notifications _notificationService;
         private readonly Service_CollectorMetadataRegistry _metadataRegistry;
         private readonly Service_PluginManager _pluginManager;
+        private readonly IAuthModeService _authModeService;
+        private readonly IService_Auth _authService;
 
         // Constructor - Inject Service_Database_Manager_Collectors, Service_Database_Manager_Sensors, and the factory
         public Controller_Collectors(
@@ -47,7 +50,9 @@ namespace JunctionRelayServer.Controllers
                 Service_Manager_Polling pollingManager,
                 Service_Notifications notificationService,
                 Service_CollectorMetadataRegistry metadataRegistry,
-                Service_PluginManager pluginManager)
+                Service_PluginManager pluginManager,
+                IAuthModeService authModeService,
+                IService_Auth authService)
         {
             _collectorDb = collectorDb;
             _sensorDb = sensorDb;
@@ -56,6 +61,8 @@ namespace JunctionRelayServer.Controllers
             _notificationService = notificationService;
             _metadataRegistry = metadataRegistry;
             _pluginManager = pluginManager;
+            _authModeService = authModeService;
+            _authService = authService;
         }
 
 
@@ -66,25 +73,31 @@ namespace JunctionRelayServer.Controllers
             return Ok(_metadataRegistry.GetAll());
         }
 
-        // POST /api/collectors/install — upload and install a zipped collector plugin
+        // POST /api/collectors/install — upload and install a zipped collector plugin.
+        // Uploaded plugins run as processes, so this needs a plugin admin (see Service_PluginUploadGuard.IsPluginAdmin);
+        // open ("none") auth mode keeps its open behaviour.
         [HttpPost("install")]
         public async Task<IActionResult> InstallCollectorPlugin(IFormFile collectorFile)
         {
             try
             {
+                if (!await IsPluginAdminAsync())
+                    return StatusCode(StatusCodes.Status403Forbidden, new { error = "Installing collector plugins requires an admin" });
+
                 if (collectorFile == null || collectorFile.Length == 0)
                     return BadRequest(new { error = "No file provided" });
 
-                if (!collectorFile.FileName.ToLowerInvariant().EndsWith(".zip"))
-                    return BadRequest(new { error = "File must be a ZIP package" });
+                var collectorsDir = _pluginManager.UserDirectory;
+
+                // Never write under the client's raw name: it must be a safe base name inside the plugin folder.
+                if (!Service_PluginUploadGuard.TryResolveUploadPath(collectorsDir, collectorFile.FileName, out var destPath, out var nameError))
+                    return BadRequest(new { error = $"Invalid plugin file name: {nameError}" });
 
                 if (collectorFile.Length > 20 * 1024 * 1024)
                     return BadRequest(new { error = "File size exceeds 20MB limit" });
 
-                var collectorsDir = _pluginManager.UserDirectory;
                 Directory.CreateDirectory(collectorsDir);
 
-                var destPath = Path.Combine(collectorsDir, collectorFile.FileName);
                 using (var stream = new FileStream(destPath, FileMode.Create))
                 {
                     await collectorFile.CopyToAsync(stream);
@@ -106,6 +119,28 @@ namespace JunctionRelayServer.Controllers
             {
                 return StatusCode(500, new { error = $"Error installing collector plugin: {ex.Message}" });
             }
+        }
+
+        private async Task<bool> IsPluginAdminAsync()
+        {
+            var mode = await _authModeService.GetCurrentAuthModeAsync();
+            if (Service_PluginUploadGuard.IsPluginAdmin(mode, isActiveLocalAdmin: false, isCloudValidated: false))
+                return true;
+
+            // Only a local token counts as a local admin - not any other scheme the default policy accepts.
+            var isActiveLocalAdmin = false;
+            var local = await HttpContext.AuthenticateAsync("Local");
+            var username = local.Succeeded ? local.Principal?.Identity?.Name : null;
+            if (!string.IsNullOrEmpty(username))
+            {
+                var user = await _authService.GetUserAsync(username);
+                isActiveLocalAdmin = user is { IsActive: true };
+            }
+
+            // Set by AuthModeAuthorizationHandler only after the Cloud API validated the bearer token.
+            var isCloudValidated = HttpContext.User.Identity is { IsAuthenticated: true, AuthenticationType: "cloud" };
+
+            return Service_PluginUploadGuard.IsPluginAdmin(mode, isActiveLocalAdmin, isCloudValidated);
         }
 
         // ⚙COLLECTOR STATS CONFIGURATION

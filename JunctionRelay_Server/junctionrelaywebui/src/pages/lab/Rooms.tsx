@@ -60,7 +60,7 @@ const HomelabRooms = () => {
     const load = useCallback(async () => {
         try {
             const [sR, pR, mR, cR, nR] = await Promise.all([
-                fetch("/api/lab/spaces"), fetch("/api/lab/spaces/placements"), fetch("/api/lab/machines"),
+                fetch("/api/lab/spaces"), fetch("/api/lab/spaces/placements"), fetch("/api/lab/machines?placeholders=false"),
                 fetch("/api/lab/components"), fetch("/api/lab/network"),
             ]);
             if (!sR.ok || !pR.ok) throw new Error("Could not read the spaces");

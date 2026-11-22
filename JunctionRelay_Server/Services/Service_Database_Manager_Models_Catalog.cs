@@ -51,11 +51,11 @@ namespace JunctionRelayServer.Services
         {
             const string sql = @"
                 INSERT INTO Models_Catalog (
-                    Name, Family, ParamsB, Architecture, ActiveParamsB, ReleaseDate, Quant, QuantsJson, ContextLength, KvCachePrecision, SizeGb,
-                    TraitsJson, StorageLocation, Category, Status, SupersededById, Notes, CreatedAt, UpdatedAt
+                    Name, HfId, Family, ParamsB, Architecture, ActiveParamsB, ReleaseDate, Quant, QuantsJson, ContextLength, KvCachePrecision, SizeGb,
+                    TraitsJson, RunsOnJson, Category, Status, SupersededById, Notes, CreatedAt, UpdatedAt
                 ) VALUES (
-                    @Name, @Family, @ParamsB, @Architecture, @ActiveParamsB, @ReleaseDate, @Quant, @QuantsJson, @ContextLength, @KvCachePrecision, @SizeGb,
-                    @TraitsJson, @StorageLocation, @Category, @Status, @SupersededById, @Notes, @CreatedAt, @UpdatedAt
+                    @Name, @HfId, @Family, @ParamsB, @Architecture, @ActiveParamsB, @ReleaseDate, @Quant, @QuantsJson, @ContextLength, @KvCachePrecision, @SizeGb,
+                    @TraitsJson, @RunsOnJson, @Category, @Status, @SupersededById, @Notes, @CreatedAt, @UpdatedAt
                 );
                 SELECT last_insert_rowid();";
 
@@ -70,10 +70,10 @@ namespace JunctionRelayServer.Services
         {
             const string sql = @"
                 UPDATE Models_Catalog SET
-                    Name = @Name, Family = @Family, ParamsB = @ParamsB, Architecture = @Architecture,
+                    Name = @Name, HfId = @HfId, Family = @Family, ParamsB = @ParamsB, Architecture = @Architecture,
                     ActiveParamsB = @ActiveParamsB, ReleaseDate = @ReleaseDate, Quant = @Quant, QuantsJson = @QuantsJson,
                     ContextLength = @ContextLength, KvCachePrecision = @KvCachePrecision,
-                    SizeGb = @SizeGb, TraitsJson = @TraitsJson, StorageLocation = @StorageLocation,
+                    SizeGb = @SizeGb, TraitsJson = @TraitsJson, RunsOnJson = @RunsOnJson,
                     Category = @Category, Status = @Status, SupersededById = @SupersededById, Notes = @Notes,
                     UpdatedAt = @UpdatedAt
                 WHERE Id = @Id";
@@ -82,20 +82,90 @@ namespace JunctionRelayServer.Services
             return await _db.ExecuteAsync(sql, entry) > 0;
         }
 
-        // Delete is for typo rows only. A model that stopped mattering is 'archived'
-        // or 'superseded' - the chain of what replaced what is the catalog's point.
+        // Every row that names a model carries its HF id; ModelId is only a cached pointer.
+        // The tables whose rows point at a catalog entry.
+        private static readonly string[] ReferenceTables =
+            { "Models_Benchmarks", "Models_Serving", "Models_Reference_Scores", "Models_Fit_Verdicts" };
+        // ⛔ NOT Models_Storage_Folders: a folder's HfId is what HF resolved, never stamped, and
+        // its ModelId is filed only by a refresh. Re-pointing folders here un-did hand
+        // assignments (a delete relinked a pinned folder to the entry being deleted, which
+        // then released the pin).
+
+        // Keep the links honest, in two passes:
+        //  1. STAMP - a row pointing at a live entry that has an HF id takes that id.
+        //  2. RELINK - a row whose HF id matches an entry points at that entry, whatever its
+        //     ModelId said (a deleted-and-recreated model gets its history back).
+        // Rows whose HF id no entry has keep their stale ModelId (ids are never reused) and
+        // read as "not in the catalog" until one does. Returns rows re-pointed.
+        public async Task<int> RelinkAsync()
+        {
+            var changed = 0;
+            foreach (var t in ReferenceTables)
+            {
+                // Also re-stamps a row whose HF id no entry has any more because its entry's
+                // id changed (a refresh re-keyed it) - the row follows its entry.
+                await _db.ExecuteAsync($@"
+                    UPDATE {t} SET HfId = (SELECT c.HfId FROM Models_Catalog c WHERE c.Id = {t}.ModelId)
+                    WHERE ModelId IN (SELECT Id FROM Models_Catalog WHERE HfId IS NOT NULL)
+                      AND (HfId IS NULL OR NOT EXISTS (SELECT 1 FROM Models_Catalog c2 WHERE c2.HfId = {t}.HfId))");
+                changed += await _db.ExecuteAsync($@"
+                    UPDATE {t} SET ModelId = (SELECT MIN(c.Id) FROM Models_Catalog c WHERE c.HfId = {t}.HfId)
+                    WHERE HfId IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM Models_Catalog c WHERE c.HfId = {t}.HfId)
+                      AND (ModelId IS NULL OR ModelId <> (SELECT MIN(c.Id) FROM Models_Catalog c WHERE c.HfId = {t}.HfId))");
+            }
+            return changed;
+        }
+
+        // Rows a delete takes with it (serving, reference scores, fit verdicts), across the catalog.
+        public async Task<int> ServingScoreVerdictCountAsync() =>
+            await _db.ExecuteScalarAsync<int>(@"
+                SELECT (SELECT COUNT(*) FROM Models_Serving) + (SELECT COUNT(*) FROM Models_Reference_Scores)
+                     + (SELECT COUNT(*) FROM Models_Fit_Verdicts)");
+
+        // How many benchmark, serving, score and verdict rows point at each entry.
+        public async Task<Dictionary<int, int>> ReferenceCountsAsync()
+        {
+            var rows = await _db.QueryAsync<(long ModelId, long N)>(@"
+                SELECT ModelId, COUNT(*) FROM (
+                    SELECT ModelId FROM Models_Benchmarks WHERE ModelId IS NOT NULL
+                    UNION ALL SELECT ModelId FROM Models_Serving
+                    UNION ALL SELECT ModelId FROM Models_Reference_Scores
+                    UNION ALL SELECT ModelId FROM Models_Fit_Verdicts)
+                GROUP BY ModelId");
+            return rows.ToDictionary(r => (int)r.ModelId, r => (int)r.N);
+        }
+
+        // Deleting a catalog entry: its HF id is stamped onto its benchmarks first, so they
+        // re-attach when a model with that id is back (RelinkAsync).
+        //
+        // ⚠️ Foreign keys ARE enforced on the app's connection (the sqlite CLI defaults them
+        // off - do not test this there). A serving row, reference score or fit verdict can
+        // not point at a deleted entry (NOT NULL ModelId), so they go WITH it - they describe
+        // a model that is no longer in the catalog. Benchmarks are measured history: they
+        // lose the ModelId, keep ModelName and HfId, and re-attach by HfId.
         public async Task<bool> DeleteAsync(int id)
         {
-            // Refuse while anything points here, or the supersession chain and the
-            // serving/benchmark history would dangle.
-            const string refsSql = @"
-                SELECT (SELECT COUNT(*) FROM Models_Catalog   WHERE SupersededById = @Id)
-                     + (SELECT COUNT(*) FROM Models_Serving   WHERE ModelId = @Id)
-                     + (SELECT COUNT(*) FROM Models_Benchmarks WHERE ModelId = @Id)";
-            var refs = await _db.ExecuteScalarAsync<int>(refsSql, new { Id = id });
-            if (refs > 0) return false;
-
-            return await _db.ExecuteAsync("DELETE FROM Models_Catalog WHERE Id = @Id", new { Id = id }) > 0;
+            await RelinkAsync();
+            using var tx = _db.BeginTransaction();
+            try
+            {
+                await _db.ExecuteAsync("UPDATE Models_Benchmarks SET ModelId = NULL WHERE ModelId = @Id", new { Id = id }, tx);
+                await _db.ExecuteAsync("DELETE FROM Models_Serving WHERE ModelId = @Id", new { Id = id }, tx);
+                await _db.ExecuteAsync("DELETE FROM Models_Reference_Scores WHERE ModelId = @Id", new { Id = id }, tx);
+                await _db.ExecuteAsync("DELETE FROM Models_Fit_Verdicts WHERE ModelId = @Id", new { Id = id }, tx);
+                // Folders are scan output: they go back to unmatched, a hand assignment included.
+                await _db.ExecuteAsync("UPDATE Models_Storage_Folders SET ModelId = NULL, Assigned = 0 WHERE ModelId = @Id", new { Id = id }, tx);
+                await _db.ExecuteAsync("UPDATE Models_Catalog SET SupersededById = NULL WHERE SupersededById = @Id", new { Id = id }, tx);
+                var deleted = await _db.ExecuteAsync("DELETE FROM Models_Catalog WHERE Id = @Id", new { Id = id }, tx) > 0;
+                tx.Commit();
+                return deleted;
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
         }
     }
 }

@@ -28,13 +28,21 @@ namespace JunctionRelayServer.Controllers
     [Route("api/models/catalog")]
     public class Controller_Models_Catalog : ControllerBase
     {
-        private static readonly string[] ValidStatuses = { "active", "archived", "superseded" };
+        private static readonly string[] ValidStatuses = { "active", "superseded" };
 
         private readonly Service_Database_Manager_Models_Catalog _catalogDb;
 
         public Controller_Models_Catalog(Service_Database_Manager_Models_Catalog catalogDb)
         {
             _catalogDb = catalogDb;
+        }
+
+        // Runs on is null (not stated) or an array of Lab machine ids - nothing else.
+        private static bool IsMachineIdArray(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return true;
+            try { System.Text.Json.JsonSerializer.Deserialize<int[]>(json); return true; }
+            catch (System.Text.Json.JsonException) { return false; }
         }
 
         [HttpGet]
@@ -67,25 +75,8 @@ namespace JunctionRelayServer.Controllers
             }
         }
 
-        [HttpPost]
-        public async Task<IActionResult> Create([FromBody] Model_Models_CatalogEntry entry)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(entry.Name))
-                    return BadRequest("Name is required.");
-                if (!string.IsNullOrWhiteSpace(entry.Status) && !ValidStatuses.Contains(entry.Status))
-                    return BadRequest($"Status must be one of: {string.Join(", ", ValidStatuses)}.");
-
-                var id = await _catalogDb.CreateAsync(entry);
-                return Ok(await _catalogDb.GetByIdAsync(id));
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[MODELS_CATALOG] {Request.Method} {Request.Path} failed: {ex.Message}");
-                return StatusCode(500, $"Error creating catalog entry: {ex.Message}");
-            }
-        }
+        // No POST: a model enters the catalog only from its folder in a storage location
+        // (POST api/models/storage/folders/{id}/model).
 
         [HttpPut("{id}")]
         public async Task<IActionResult> Update(int id, [FromBody] Model_Models_CatalogEntry entry)
@@ -100,9 +91,18 @@ namespace JunctionRelayServer.Controllers
                     return BadRequest($"Status must be one of: {string.Join(", ", ValidStatuses)}.");
                 if (entry.SupersededById == id)
                     return BadRequest("An entry cannot supersede itself.");
+                if (!IsMachineIdArray(entry.RunsOnJson))
+                    return BadRequest("RunsOnJson must be a JSON array of Lab machine ids, e.g. [3,7].");
 
                 entry.Id = id;
+                // The HF id is the identity: a body without one keeps it; a changed one
+                // re-points every row that carries it.
+                // A pasted page link (https://huggingface.co/Qwen/Qwen3.8-27B/tree/main) is stored as its owner/repo.
+                if (!string.IsNullOrWhiteSpace(entry.HfId) && Service_Models_HfResolver.NormalizeRepo(entry.HfId) == null)
+                    return BadRequest("Hugging Face: paste the model's page link (https://huggingface.co/owner/repo) or owner/repo.");
+                entry.HfId = string.IsNullOrWhiteSpace(entry.HfId) ? existing.HfId : Service_Models_HfResolver.NormalizeRepo(entry.HfId);
                 await _catalogDb.UpdateAsync(entry);
+                await _catalogDb.RelinkAsync();
                 return Ok(await _catalogDb.GetByIdAsync(id));
             }
             catch (Exception ex)
@@ -112,7 +112,8 @@ namespace JunctionRelayServer.Controllers
             }
         }
 
-        // Typo rows only — a model that stopped mattering is archived or superseded.
+        // Benchmarks keep the entry's HF id and re-attach when a model with it is back; its
+        // serving rows, reference scores and fit verdicts are deleted with it (see DeleteAsync).
         [HttpDelete("{id}")]
         public async Task<IActionResult> Delete(int id)
         {
@@ -121,10 +122,8 @@ namespace JunctionRelayServer.Controllers
                 var existing = await _catalogDb.GetByIdAsync(id);
                 if (existing == null) return NotFound($"No catalog entry with id {id}.");
 
-                var deleted = await _catalogDb.DeleteAsync(id);
-                if (!deleted)
-                    return Conflict("Entry is referenced by serving assignments, benchmarks or a supersession chain. Archive it instead.");
-                return Ok(new { deleted = true });
+                await _catalogDb.DeleteAsync(id);
+                return Ok(new { deleted = true, hfId = existing.HfId });
             }
             catch (Exception ex)
             {
